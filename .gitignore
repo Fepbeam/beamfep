@@ -1,0 +1,4 @@
+node_modules/
+exam_platform.db
+exam_platform.db-*
+*.log

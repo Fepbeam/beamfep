@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="ScholarQuest – แพลตฟอร์มฝึกทำโจทย์และสอบจำลองแบบเกม สะสมเลเวล ฉายา และเหรียญนักปราชญ์">
+  <title>ScholarQuest | สนามสอบนักปราชญ์</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Prompt:wght@400;500;600;700&family=Sarabun:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎓</text></svg>">
+</head>
+<body data-theme="theme_default">
+  <canvas id="particles" aria-hidden="true"></canvas>
+
+  <!-- ===================== Authentication screen ===================== -->
+  <section id="auth-screen" class="auth-screen">
+    <div class="auth-hero">
+      <div class="brand brand-lg"><span class="brand-icon">🎓</span><span>Scholar<b>Quest</b></span></div>
+      <h1>สนามสอบของ<br><span class="text-gradient">นักปราชญ์ยุคใหม่</span></h1>
+      <p class="muted">ฝึกทำโจทย์คณิตศาสตร์ ภาษาอังกฤษ และวิทยาศาสตร์ ตั้งแต่ประถมถึงมหาวิทยาลัย
+        ทั้งแนว สอวน. TCAS และ A-Level พร้อมเฉลยละเอียดทุกข้อ สะสม XP เลื่อนเลเวล ปลดล็อกฉายา
+        และแต่งโปรไฟล์ด้วยเหรียญนักปราชญ์</p>
+      <ul class="hero-points">
+        <li><span>📚</span> คลังข้อสอบพร้อมเฉลยละเอียดภาษาไทย</li>
+        <li><span>⏱️</span> สอบจำลองเสมือนจริง จับเวลา พร้อมรายงานวิเคราะห์ผล</li>
+        <li><span>🏆</span> กระดานจัดอันดับเรียลไทม์ร่วมกับผู้เล่นทั้งเซิร์ฟเวอร์</li>
+        <li><span>🛍️</span> ร้านค้าธีม กรอบโปรไฟล์ และเอฟเฟกต์สุดพิเศษ</li>
+      </ul>
+      <div class="hero-stats" id="hero-stats"></div>
+    </div>
+
+    <div class="auth-card card">
+      <div class="tabs auth-tabs" role="tablist">
+        <button class="tab active" data-auth-tab="login" role="tab">เข้าสู่ระบบ</button>
+        <button class="tab" data-auth-tab="register" role="tab">สมัครสมาชิก</button>
+      </div>
+
+      <form id="login-form" class="auth-form" autocomplete="on">
+        <h2>ยินดีต้อนรับกลับมา 👋</h2>
+        <p class="muted small">เข้าสู่ระบบเพื่อเริ่มสะสม XP ต่อจากเดิม</p>
+        <label class="field">
+          <span>ชื่อผู้ใช้</span>
+          <input name="username" type="text" required minlength="3" maxlength="20" autocomplete="username" placeholder="เช่น somchai_2009">
+        </label>
+        <label class="field">
+          <span>รหัสผ่าน</span>
+          <input name="password" type="password" required minlength="6" autocomplete="current-password" placeholder="อย่างน้อย 6 ตัวอักษร">
+        </label>
+        <p class="form-error" data-error></p>
+        <button class="btn btn-primary btn-block" type="submit">เข้าสู่ระบบ</button>
+      </form>
+
+      <form id="register-form" class="auth-form hidden" autocomplete="off">
+        <h2>สร้างบัญชีนักปราชญ์ ✨</h2>
+        <p class="muted small">รับฟรีทันที 300 เหรียญนักปราชญ์ สำหรับช้อปปิ้งในร้านค้า</p>
+        <label class="field">
+          <span>ชื่อผู้ใช้ (ภาษาอังกฤษ/ตัวเลข/_)</span>
+          <input name="username" type="text" required pattern="[A-Za-z0-9_]{3,20}" minlength="3" maxlength="20" autocomplete="username" placeholder="เช่น somchai_2009">
+        </label>
+        <label class="field">
+          <span>ชื่อที่ใช้แสดงบนกระดานจัดอันดับ</span>
+          <input name="displayName" type="text" required maxlength="30" placeholder="เช่น สมชาย ใจดี">
+        </label>
+        <label class="field">
+          <span>รหัสผ่าน</span>
+          <input name="password" type="password" required minlength="6" autocomplete="new-password" placeholder="อย่างน้อย 6 ตัวอักษร">
+        </label>
+        <div class="field">
+          <span>เลือกรูปโปรไฟล์</span>
+          <div class="avatar-picker" id="register-avatars"></div>
+          <input type="hidden" name="avatar" value="🎓">
+        </div>
+        <p class="form-error" data-error></p>
+        <button class="btn btn-primary btn-block" type="submit">สมัครสมาชิกและเริ่มเลย</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- ===================== Main application ===================== -->
+  <div id="app" class="app-shell hidden">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand"><span class="brand-icon">🎓</span><span>Scholar<b>Quest</b></span></div>
+
+      <div class="side-profile" id="side-profile"></div>
+
+      <nav class="nav" id="nav">
+        <button class="nav-item" data-view="dashboard"><span>🏠</span>แดชบอร์ด</button>
+        <button class="nav-item" data-view="setup"><span>📝</span>คลังข้อสอบ &amp; สอบจำลอง</button>
+        <button class="nav-item" data-view="leaderboard"><span>🏆</span>กระดานจัดอันดับ</button>
+        <button class="nav-item" data-view="shop"><span>🛍️</span>ร้านค้า</button>
+        <button class="nav-item" data-view="profile"><span>🎒</span>โปรไฟล์ &amp; คลังไอเทม</button>
+        <button class="nav-item" data-view="history"><span>📊</span>ประวัติการสอบ</button>
+        <button class="nav-item hidden" data-view="database" id="nav-database"><span>🗄️</span>ตรวจสอบฐานข้อมูล</button>
+        <button class="nav-item hidden" data-view="admin" id="nav-admin"><span>🛡️</span>จัดการข้อสอบ</button>
+      </nav>
+
+      <button class="btn btn-ghost btn-block logout-btn" id="logout-btn">🚪 ออกจากระบบ</button>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <button class="icon-btn menu-toggle" id="menu-toggle" aria-label="เปิดเมนู">☰</button>
+        <h1 class="page-title" id="page-title">แดชบอร์ด</h1>
+        <div class="topbar-right">
+          <span class="chip chip-online" id="online-chip" title="ผู้ใช้ออนไลน์ขณะนี้"><i class="dot"></i><b id="online-count">0</b> ออนไลน์</span>
+          <span class="chip chip-level" id="top-level" title="เลเวลปัจจุบัน">Lv. 1</span>
+          <span class="chip chip-coins" id="top-coins" title="เหรียญนักปราชญ์">🪙 0</span>
+        </div>
+      </header>
+      <main id="view" class="view" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  <div id="activity-feed" class="activity-feed" aria-live="polite"></div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

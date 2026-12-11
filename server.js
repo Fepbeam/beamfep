@@ -1,0 +1,981 @@
+/**
+ * server.js
+ * Unified Express + Socket.io server: REST API, authentication,
+ * exam engine, gamification, shop and static SPA hosting.
+ */
+const path = require('path');
+const http = require('http');
+const crypto = require('crypto');
+const express = require('express');
+const { Server } = require('socket.io');
+const { initDatabase, hashPassword, verifyPassword, registerDbDumpRoute } = require('./database');
+
+const PORT = Number(process.env.PORT) || 3000;
+const ADMIN_KEY = process.env.ADMIN_KEY || '';
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+/** When no ADMIN_KEY is configured and we are not in production, the DB dump is open for easy debugging. */
+const DB_DUMP_OPEN = !ADMIN_KEY && !IS_PRODUCTION;
+const SESSION_DAYS = 30;
+const EXAM_SESSION_TTL_MS = 6 * 60 * 60 * 1000;
+
+/* ================================================================== */
+/* Static metadata (Thai labels)                                       */
+/* ================================================================== */
+const SUBJECTS = {
+  math: {
+    name: 'คณิตศาสตร์', icon: '📐',
+    subcategories: {
+      algebra: 'พีชคณิต', geometry: 'เรขาคณิต', calculus: 'แคลคูลัส',
+      probability: 'ความน่าจะเป็นและสถิติ', number_theory: 'ทฤษฎีจำนวน', combinatorics: 'คอมบินาทอริก',
+    },
+  },
+  english: {
+    name: 'ภาษาอังกฤษ', icon: '🔤',
+    subcategories: {
+      grammar: 'ไวยากรณ์และโครงสร้าง', reading: 'การอ่านจับใจความ', vocabulary: 'คำศัพท์และสำนวน',
+      error_identification: 'หาจุดผิด', conversation: 'บทสนทนา',
+    },
+  },
+  science: {
+    name: 'วิทยาศาสตร์', icon: '🔬',
+    subcategories: {
+      physics: 'ฟิสิกส์', chemistry: 'เคมี', biology: 'ชีววิทยา', earth_space: 'โลก ดาราศาสตร์ และอวกาศ',
+    },
+  },
+};
+
+const EDUCATION_LEVELS = [
+  { key: 'primary', name: 'ประถมศึกษา', group: 'ประถมศึกษา' },
+  { key: 'm1', name: 'มัธยมศึกษาปีที่ 1 (ม.1)', group: 'มัธยมศึกษา' },
+  { key: 'm2', name: 'มัธยมศึกษาปีที่ 2 (ม.2)', group: 'มัธยมศึกษา' },
+  { key: 'm3', name: 'มัธยมศึกษาปีที่ 3 (ม.3)', group: 'มัธยมศึกษา' },
+  { key: 'm4', name: 'มัธยมศึกษาปีที่ 4 (ม.4)', group: 'มัธยมศึกษา' },
+  { key: 'm5', name: 'มัธยมศึกษาปีที่ 5 (ม.5)', group: 'มัธยมศึกษา' },
+  { key: 'm6', name: 'มัธยมศึกษาปีที่ 6 (ม.6)', group: 'มัธยมศึกษา' },
+  { key: 'uni1', name: 'มหาวิทยาลัย ปี 1', group: 'มหาวิทยาลัย' },
+  { key: 'uni2', name: 'มหาวิทยาลัย ปี 2', group: 'มหาวิทยาลัย' },
+  { key: 'uni3', name: 'มหาวิทยาลัย ปี 3', group: 'มหาวิทยาลัย' },
+  { key: 'uni4', name: 'มหาวิทยาลัย ปี 4', group: 'มหาวิทยาลัย' },
+];
+
+const EXAM_TYPES = [
+  { key: 'posn', name: 'สอวน. / โอลิมปิกวิชาการ' },
+  { key: 'tcas', name: 'สอบเข้ามหาวิทยาลัย (TCAS / A-Level / TGAT-TPAT)' },
+  { key: 'upper_secondary', name: 'สอบระดับ ม.ปลาย' },
+  { key: 'lower_secondary', name: 'สอบระดับ ม.ต้น' },
+  { key: 'proficiency', name: 'สอบวัดความรู้ทางวิชาการ' },
+  { key: 'competitive', name: 'ข้อสอบแข่งขันทั่วไป' },
+];
+
+const DIFFICULTY_LABELS = {
+  1: 'ง่ายมาก', 2: 'ง่าย', 3: 'ค่อนข้างง่าย', 4: 'ปานกลาง', 5: 'ปานกลางค่อนยาก',
+  6: 'ยาก', 7: 'ยากมาก', 8: 'ระดับแข่งขัน', 9: 'ระดับโอลิมปิก', 10: 'ระดับโอลิมปิก/สุดโหด',
+};
+
+const SHOP_CATEGORIES = {
+  theme: 'ธีมตกแต่งหน้าเว็บ',
+  frame: 'กรอบโปรไฟล์',
+  effect: 'เอฟเฟกต์ชื่อบนกระดานจัดอันดับ',
+  particle: 'เอฟเฟกต์อนุภาคพื้นหลัง',
+};
+
+const AVATARS = ['🎓', '🦉', '🐯', '🐼', '🦊', '🐱', '🐶', '🐲', '🦄', '🐧', '🤖', '👩‍🔬', '👨‍💻', '🧑‍🚀', '🧙', '🥷', '🦸', '🌟', '🚀', '📚'];
+
+/** Titles are derived from user statistics; `check` decides if a title is unlocked. */
+const TITLES = [
+  { key: 'novice', name: 'ผู้เริ่มต้นแห่งการเรียนรู้', icon: '🌱', tier: 1, requirement: 'ได้รับทันทีเมื่อสมัครสมาชิก', check: () => true },
+  { key: 'diligent', name: 'นักเรียนผู้ขยันหมั่นเพียร', icon: '📖', tier: 1, requirement: 'ถึงเลเวล 3', check: (u) => u.level >= 3 },
+  { key: 'seeker', name: 'นักแสวงหาความรู้', icon: '🔍', tier: 2, requirement: 'ตอบถูกสะสม 25 ข้อ', check: (u) => u.total_correct >= 25 },
+  { key: 'exam_warrior', name: 'นักรบสนามสอบ', icon: '⚔️', tier: 2, requirement: 'ทำสอบจำลองครบ 5 ครั้ง', check: (u) => u.mock_count >= 5 },
+  { key: 'math_warrior', name: 'จอมยุทธ์คณิตศาสตร์', icon: '📐', tier: 2, requirement: 'ตอบคณิตศาสตร์ถูกสะสม 15 ข้อ', check: (u) => u.math_correct >= 15 },
+  { key: 'english_master', name: 'เซียนภาษาอังกฤษ', icon: '🔤', tier: 2, requirement: 'ตอบภาษาอังกฤษถูกสะสม 15 ข้อ', check: (u) => u.english_correct >= 15 },
+  { key: 'science_sage', name: 'นักวิทยาศาสตร์รุ่นเยาว์', icon: '🔬', tier: 2, requirement: 'ตอบวิทยาศาสตร์ถูกสะสม 15 ข้อ', check: (u) => u.science_correct >= 15 },
+  { key: 'fearless', name: 'ผู้ไม่หวั่นโจทย์ยาก', icon: '🛡️', tier: 3, requirement: 'ตอบถูกโจทย์ความยากระดับ 7 ขึ้นไป', check: (u) => u.hardest_cleared >= 7 },
+  { key: 'posn_conqueror', name: 'ผู้พิชิตข้อสอบ สอวน.', icon: '🏆', tier: 3, requirement: 'ตอบข้อสอบแนว สอวน. ถูกสะสม 10 ข้อ', check: (u) => u.posn_correct >= 10 },
+  { key: 'exam_king', name: 'เจ้าแห่งสนามสอบ', icon: '👑', tier: 3, requirement: 'ได้คะแนนสอบจำลอง 90% ขึ้นไป (อย่างน้อย 5 ข้อ)', check: (u) => u.best_mock_percent >= 90 },
+  { key: 'polymath', name: 'ผู้รอบรู้สามศาสตร์', icon: '🧠', tier: 4, requirement: 'ตอบถูกทุกวิชา วิชาละ 10 ข้อขึ้นไป', check: (u) => u.math_correct >= 10 && u.english_correct >= 10 && u.science_correct >= 10 },
+  { key: 'siam_sage', name: 'ปราชญ์แห่งสยาม', icon: '🏯', tier: 4, requirement: 'ถึงเลเวล 15', check: (u) => u.level >= 15 },
+  { key: 'olympiad_legend', name: 'ตำนานระดับโอลิมปิก', icon: '🌠', tier: 5, requirement: 'ตอบถูกโจทย์ระดับ 10 และถึงเลเวล 10', check: (u) => u.hardest_cleared >= 10 && u.level >= 10 },
+];
+const TITLE_MAP = Object.fromEntries(TITLES.map((t) => [t.key, t]));
+
+/* ================================================================== */
+/* Reward & level formulas                                             */
+/* ================================================================== */
+const MOCK_MULTIPLIER = 1.5;
+const xpForDifficulty = (d) => Math.round(10 * Math.pow(1.4, d - 1));
+const coinsForDifficulty = (d) => Math.round(3 * Math.pow(1.35, d - 1));
+const xpToNextLevel = (level) => Math.round(100 * Math.pow(level, 1.6));
+
+function levelInfo(xp) {
+  let level = 1;
+  let remaining = xp;
+  while (remaining >= xpToNextLevel(level)) {
+    remaining -= xpToNextLevel(level);
+    level += 1;
+  }
+  const needed = xpToNextLevel(level);
+  return { level, xpIntoLevel: remaining, xpForNext: needed, percent: Math.floor((remaining / needed) * 100) };
+}
+
+const unlockedTitleKeys = (u) => TITLES.filter((t) => t.check(u)).map((t) => t.key);
+
+/* ================================================================== */
+/* Helpers                                                             */
+/* ================================================================== */
+class ApiError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+const clampInt = (v, min, max, fallback) => {
+  const n = Number.parseInt(v, 10);
+  if (Number.isNaN(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+};
+const isValidSubject = (s) => s === 'all' || Object.prototype.hasOwnProperty.call(SUBJECTS, s);
+const isValidLevel = (l) => l === 'all' || EDUCATION_LEVELS.some((x) => x.key === l);
+const isValidExamType = (t) => t === 'all' || EXAM_TYPES.some((x) => x.key === t);
+
+function publicUser(u) {
+  const info = levelInfo(u.xp);
+  return {
+    id: u.id,
+    username: u.username,
+    displayName: u.display_name,
+    avatar: u.avatar,
+    role: u.role,
+    xp: u.xp,
+    level: info.level,
+    levelProgress: info,
+    coins: u.coins,
+    stats: {
+      totalAnswered: u.total_answered,
+      totalCorrect: u.total_correct,
+      accuracy: u.total_answered ? Math.round((u.total_correct / u.total_answered) * 100) : 0,
+      mathCorrect: u.math_correct,
+      englishCorrect: u.english_correct,
+      scienceCorrect: u.science_correct,
+      posnCorrect: u.posn_correct,
+      hardestCleared: u.hardest_cleared,
+      bestMockPoints: u.best_mock_points,
+      bestMockPercent: u.best_mock_percent,
+      mockCount: u.mock_count,
+    },
+    equipped: {
+      title: u.equipped_title,
+      theme: u.equipped_theme || 'theme_default',
+      frame: u.equipped_frame,
+      effect: u.equipped_effect,
+      particle: u.equipped_particle,
+    },
+    unlockedTitles: unlockedTitleKeys(u),
+    createdAt: u.created_at,
+  };
+}
+
+/* ================================================================== */
+/* Bootstrap                                                           */
+/* ================================================================== */
+async function main() {
+  const db = await initDatabase();
+  const app = express();
+  const server = http.createServer(app);
+  const io = new Server(server);
+
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '2mb' }));
+
+  /* ---------------- Authentication middleware ---------------- */
+  async function loadUserFromToken(token) {
+    if (!token) return null;
+    return db.get(
+      `SELECT u.* FROM Sessions s JOIN Users u ON u.id = s.user_id
+        WHERE s.token = ? AND s.expires_at > datetime('now')`,
+      [token]
+    );
+  }
+
+  app.use(wrap(async (req, res, next) => {
+    const header = req.get('authorization') || '';
+    const token = header.startsWith('Bearer ') ? header.slice(7).trim() : null;
+    req.token = token;
+    req.user = await loadUserFromToken(token);
+    next();
+  }));
+
+  const requireAuth = (req, res, next) => {
+    if (!req.user) return next(new ApiError(401, 'กรุณาเข้าสู่ระบบก่อนใช้งาน'));
+    return next();
+  };
+  const hasAdminKey = (req) => Boolean(ADMIN_KEY) && (req.query.key === ADMIN_KEY || req.get('x-admin-key') === ADMIN_KEY);
+  const isAdmin = (req) => (req.user && req.user.role === 'admin') || hasAdminKey(req);
+  const canReadDump = (req) => isAdmin(req) || DB_DUMP_OPEN;
+  const requireAdmin = (req, res, next) => {
+    if (!isAdmin(req)) return next(new ApiError(403, 'เฉพาะผู้ดูแลระบบเท่านั้น'));
+    return next();
+  };
+
+  async function createSession(userId) {
+    const token = crypto.randomBytes(32).toString('hex');
+    await db.run(
+      `INSERT INTO Sessions (token, user_id, expires_at) VALUES (?, ?, datetime('now', ?))`,
+      [token, userId, `+${SESSION_DAYS} days`]
+    );
+    return token;
+  }
+
+  /* ---------------- Realtime (Socket.io) ---------------- */
+  const onlineUsers = new Map(); // userId -> number of open sockets
+  let leaderboardTimer = null;
+
+  const broadcastPresence = () => io.emit('presence', { online: io.engine.clientsCount, onlineUserIds: [...onlineUsers.keys()] });
+  const notifyLeaderboard = () => {
+    if (leaderboardTimer) return;
+    leaderboardTimer = setTimeout(() => { leaderboardTimer = null; io.emit('leaderboard:update'); }, 800);
+  };
+  const broadcastActivity = (message, icon = '✨') => io.emit('activity', { message, icon, at: Date.now() });
+
+  io.on('connection', async (socket) => {
+    let userId = null;
+    try {
+      const user = await loadUserFromToken(socket.handshake.auth && socket.handshake.auth.token);
+      if (user) {
+        userId = user.id;
+        onlineUsers.set(userId, (onlineUsers.get(userId) || 0) + 1);
+      }
+    } catch (err) {
+      console.error('[socket] auth error', err.message);
+    }
+    broadcastPresence();
+    socket.on('disconnect', () => {
+      if (userId && onlineUsers.has(userId)) {
+        const n = onlineUsers.get(userId) - 1;
+        if (n <= 0) onlineUsers.delete(userId); else onlineUsers.set(userId, n);
+      }
+      broadcastPresence();
+    });
+  });
+
+  /* ---------------- Reward engine ---------------- */
+  /**
+   * Applies XP/coins/stat changes atomically and reports level-ups and new titles.
+   * delta: { xp, coins, answered, correct, math, english, science, posn, hardest, mockPoints, mockPercent, mockCompleted }
+   */
+  async function grantRewards(tx, userId, delta) {
+    const before = await tx.get('SELECT * FROM Users WHERE id = ?', [userId]);
+    const newXp = before.xp + (delta.xp || 0);
+    const newLevel = levelInfo(newXp).level;
+    await tx.run(
+      `UPDATE Users SET
+         xp = ?, level = ?, coins = coins + ?,
+         total_answered = total_answered + ?, total_correct = total_correct + ?,
+         math_correct = math_correct + ?, english_correct = english_correct + ?, science_correct = science_correct + ?,
+         posn_correct = posn_correct + ?, hardest_cleared = MAX(hardest_cleared, ?),
+         best_mock_points = MAX(best_mock_points, ?), best_mock_percent = MAX(best_mock_percent, ?),
+         mock_count = mock_count + ?
+       WHERE id = ?`,
+      [
+        newXp, newLevel, delta.coins || 0,
+        delta.answered || 0, delta.correct || 0,
+        delta.math || 0, delta.english || 0, delta.science || 0,
+        delta.posn || 0, delta.hardest || 0,
+        delta.mockPoints || 0, delta.mockPercent || 0,
+        delta.mockCompleted ? 1 : 0,
+        userId,
+      ]
+    );
+    const after = await tx.get('SELECT * FROM Users WHERE id = ?', [userId]);
+    const beforeTitles = new Set(unlockedTitleKeys(before));
+    const newTitles = unlockedTitleKeys(after)
+      .filter((k) => !beforeTitles.has(k))
+      .map((k) => ({ key: k, name: TITLE_MAP[k].name, icon: TITLE_MAP[k].icon }));
+    return { before, after, levelBefore: before.level, levelAfter: newLevel, newTitles };
+  }
+
+  function statDeltaFor(question, correct) {
+    return {
+      answered: 1,
+      correct: correct ? 1 : 0,
+      math: correct && question.subject === 'math' ? 1 : 0,
+      english: correct && question.subject === 'english' ? 1 : 0,
+      science: correct && question.subject === 'science' ? 1 : 0,
+      posn: correct && question.exam_type === 'posn' ? 1 : 0,
+      hardest: correct ? question.difficulty : 0,
+    };
+  }
+
+  function addDelta(a, b) {
+    const out = { ...a };
+    for (const [k, v] of Object.entries(b)) {
+      out[k] = k === 'hardest' ? Math.max(out[k] || 0, v) : (out[k] || 0) + v;
+    }
+    return out;
+  }
+
+  function announceProgress(user, grant) {
+    if (grant.levelAfter > grant.levelBefore) {
+      broadcastActivity(`${user.display_name} เลื่อนขึ้นเป็นเลเวล ${grant.levelAfter}!`, '⬆️');
+    }
+    for (const t of grant.newTitles) broadcastActivity(`${user.display_name} ปลดล็อกฉายา "${t.name}"`, t.icon);
+    notifyLeaderboard();
+  }
+
+  /* ---------------- Question selection ---------------- */
+  function normalizeFilters(body) {
+    const subject = isValidSubject(body.subject) ? body.subject : 'all';
+    let subcategories = Array.isArray(body.subcategories) ? body.subcategories : [];
+    if (subject === 'all') subcategories = [];
+    else subcategories = subcategories.filter((c) => SUBJECTS[subject].subcategories[c]);
+    const educationLevel = isValidLevel(body.educationLevel) ? body.educationLevel : 'all';
+    const examType = isValidExamType(body.examType) ? body.examType : 'all';
+    let diffMin = clampInt(body.diffMin, 1, 10, 1);
+    let diffMax = clampInt(body.diffMax, 1, 10, 10);
+    if (diffMin > diffMax) [diffMin, diffMax] = [diffMax, diffMin];
+    return { subject, subcategories, educationLevel, examType, diffMin, diffMax };
+  }
+
+  function buildWhere(f, { useLevel = true, useType = true, diffPad = 0 } = {}) {
+    const clauses = [];
+    const params = [];
+    if (f.subject !== 'all') { clauses.push('subject = ?'); params.push(f.subject); }
+    if (f.subcategories.length) {
+      clauses.push(`subcategory IN (${f.subcategories.map(() => '?').join(',')})`);
+      params.push(...f.subcategories);
+    }
+    if (useLevel && f.educationLevel !== 'all') { clauses.push('education_level = ?'); params.push(f.educationLevel); }
+    if (useType && f.examType !== 'all') { clauses.push('exam_type = ?'); params.push(f.examType); }
+    clauses.push('difficulty BETWEEN ? AND ?');
+    params.push(Math.max(1, f.diffMin - diffPad), Math.min(10, f.diffMax + diffPad));
+    return { sql: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '', params };
+  }
+
+  async function countQuestions(f) {
+    const strict = buildWhere(f);
+    const broad = buildWhere(f, { useLevel: false, useType: false, diffPad: 10 });
+    const [a, b] = await Promise.all([
+      db.get(`SELECT COUNT(*) AS n FROM Questions ${strict.sql}`, strict.params),
+      db.get(`SELECT COUNT(*) AS n FROM Questions ${broad.sql}`, broad.params),
+    ]);
+    return { exact: a.n, available: b.n };
+  }
+
+  /** Picks questions matching filters; progressively relaxes filters when the bank is too small. */
+  async function selectQuestions(f, count) {
+    const stages = [
+      { opts: {}, note: null },
+      { opts: { useType: false }, note: 'ไม่จำกัดประเภทการสอบ', skip: f.examType === 'all' },
+      { opts: { useType: false, useLevel: false }, note: 'ไม่จำกัดระดับชั้น', skip: f.educationLevel === 'all' },
+      { opts: { useType: false, useLevel: false, diffPad: 2 }, note: 'ขยายช่วงความยาก ±2 ระดับ', skip: f.diffMin === 1 && f.diffMax === 10 },
+      { opts: { useType: false, useLevel: false, diffPad: 10 }, note: 'ไม่จำกัดระดับความยาก', skip: f.diffMin === 1 && f.diffMax === 10 },
+    ];
+    const picked = [];
+    const notes = [];
+    for (const stage of stages) {
+      if (picked.length >= count) break;
+      if (stage.skip) continue;
+      const where = buildWhere(f, stage.opts);
+      const exclude = picked.length ? `${where.sql ? ' AND' : ' WHERE'} id NOT IN (${picked.map(() => '?').join(',')})` : '';
+      const rows = await db.all(
+        `SELECT * FROM Questions ${where.sql}${exclude} ORDER BY RANDOM() LIMIT ?`,
+        [...where.params, ...picked.map((q) => q.id), count - picked.length]
+      );
+      if (rows.length && stage.note) notes.push(`${stage.note} (+${rows.length} ข้อ)`);
+      picked.push(...rows);
+    }
+    return { questions: picked, notes };
+  }
+
+  const clientQuestion = (q) => ({
+    id: q.id,
+    subject: q.subject,
+    subcategory: q.subcategory,
+    educationLevel: q.education_level,
+    examType: q.exam_type,
+    difficulty: q.difficulty,
+    text: q.question_text,
+    passage: q.passage,
+    choices: JSON.parse(q.choices),
+  });
+
+  /* ---------------- In-memory exam sessions ---------------- */
+  const examSessions = new Map();
+  setInterval(() => {
+    const now = Date.now();
+    for (const [id, s] of examSessions) if (now - s.startedAt > EXAM_SESSION_TTL_MS) examSessions.delete(id);
+  }, 10 * 60 * 1000).unref();
+
+  function getOwnSession(req) {
+    const s = examSessions.get(req.params.id);
+    if (!s || s.userId !== req.user.id) throw new ApiError(404, 'ไม่พบชุดข้อสอบนี้ หรือหมดเวลาแล้ว กรุณาเริ่มใหม่');
+    if (s.finished) throw new ApiError(409, 'ชุดข้อสอบนี้ส่งคำตอบไปแล้ว');
+    return s;
+  }
+
+  /** Builds the analytics report stored in ExamHistory.details */
+  function buildReport(session, answers, timeSpent, flagged, totalTimeSec) {
+    const bySub = new Map();
+    const byDiff = new Map();
+    let correct = 0; let unanswered = 0; let points = 0;
+    const questions = session.questions.map((q, idx) => {
+      const chosen = Object.prototype.hasOwnProperty.call(answers, q.id) ? answers[q.id] : null;
+      const isCorrect = chosen === q.correct_index;
+      if (chosen === null || chosen === undefined) unanswered += 1;
+      if (isCorrect) { correct += 1; points += q.difficulty * 10; }
+      const t = Math.max(0, Math.round(Number(timeSpent[q.id]) || 0));
+      const subKey = `${q.subject}:${q.subcategory}`;
+      const sub = bySub.get(subKey) || { subject: q.subject, subcategory: q.subcategory, name: SUBJECTS[q.subject].subcategories[q.subcategory], total: 0, correct: 0, time: 0 };
+      sub.total += 1; sub.correct += isCorrect ? 1 : 0; sub.time += t;
+      bySub.set(subKey, sub);
+      const d = byDiff.get(q.difficulty) || { difficulty: q.difficulty, total: 0, correct: 0 };
+      d.total += 1; d.correct += isCorrect ? 1 : 0;
+      byDiff.set(q.difficulty, d);
+      return {
+        no: idx + 1,
+        id: q.id,
+        subject: q.subject,
+        subcategory: q.subcategory,
+        difficulty: q.difficulty,
+        examType: q.exam_type,
+        text: q.question_text,
+        passage: q.passage,
+        choices: JSON.parse(q.choices),
+        chosen: chosen === undefined ? null : chosen,
+        correctIndex: q.correct_index,
+        correct: isCorrect,
+        explanation: q.explanation,
+        timeSpent: t,
+        flagged: flagged.includes(q.id),
+      };
+    });
+    const total = session.questions.length;
+    return {
+      summary: {
+        total,
+        correct,
+        wrong: total - correct - unanswered,
+        unanswered,
+        percent: total ? Math.round((correct / total) * 1000) / 10 : 0,
+        points,
+        maxPoints: session.questions.reduce((s, q) => s + q.difficulty * 10, 0),
+        timeSpentSec: totalTimeSec,
+        timeLimitSec: session.timeLimitSec,
+        avgTimePerQuestion: total ? Math.round(totalTimeSec / total) : 0,
+        flaggedCount: flagged.length,
+      },
+      bySubcategory: [...bySub.values()].map((s) => ({ ...s, percent: Math.round((s.correct / s.total) * 100), avgTime: Math.round(s.time / s.total) })),
+      byDifficulty: [...byDiff.values()].sort((a, b) => a.difficulty - b.difficulty),
+      questions,
+      config: session.config,
+      notes: session.notes,
+    };
+  }
+
+  async function saveHistory(tx, session, report, xp, coins) {
+    const c = session.config;
+    const res = await tx.run(
+      `INSERT INTO ExamHistory (user_id, mode, subject, subcategories, education_level, exam_type, difficulty_min, difficulty_max,
+         total_questions, correct_count, score_percent, score_points, time_limit_sec, time_spent_sec, xp_earned, coins_earned, details)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        session.userId, session.mode, c.subject, JSON.stringify(c.subcategories), c.educationLevel, c.examType, c.diffMin, c.diffMax,
+        report.summary.total, report.summary.correct, report.summary.percent, report.summary.points,
+        session.timeLimitSec, report.summary.timeSpentSec, xp, coins, JSON.stringify(report),
+      ]
+    );
+    return res.lastID;
+  }
+
+  /* ================================================================== */
+  /* Routes                                                              */
+  /* ================================================================== */
+
+  /* ---------------- Meta ---------------- */
+  app.get('/api/meta', (req, res) => {
+    const rewards = {};
+    for (let d = 1; d <= 10; d += 1) rewards[d] = { xp: xpForDifficulty(d), coins: coinsForDifficulty(d) };
+    res.json({
+      subjects: SUBJECTS,
+      educationLevels: EDUCATION_LEVELS,
+      examTypes: EXAM_TYPES,
+      difficultyLabels: DIFFICULTY_LABELS,
+      shopCategories: SHOP_CATEGORIES,
+      avatars: AVATARS,
+      titles: TITLES.map(({ check, ...t }) => t),
+      rewards,
+      mockMultiplier: MOCK_MULTIPLIER,
+      dbDumpOpen: DB_DUMP_OPEN,
+    });
+  });
+
+  app.get('/api/stats', wrap(async (req, res) => {
+    const [u, q, h] = await Promise.all([
+      db.get('SELECT COUNT(*) AS n FROM Users'),
+      db.get('SELECT COUNT(*) AS n FROM Questions'),
+      db.get('SELECT COUNT(*) AS n FROM ExamHistory'),
+    ]);
+    res.json({ users: u.n, questions: q.n, examsTaken: h.n, online: io.engine.clientsCount });
+  }));
+
+  /* ---------------- Auth ---------------- */
+  app.post('/api/auth/register', wrap(async (req, res) => {
+    const username = String(req.body.username || '').trim();
+    const password = String(req.body.password || '');
+    const displayName = String(req.body.displayName || username).trim().slice(0, 30);
+    const avatar = AVATARS.includes(req.body.avatar) ? req.body.avatar : AVATARS[0];
+    if (!/^[A-Za-z0-9_]{3,20}$/.test(username)) {
+      throw new ApiError(400, 'ชื่อผู้ใช้ต้องเป็นภาษาอังกฤษ ตัวเลข หรือ _ ความยาว 3–20 ตัวอักษร');
+    }
+    if (password.length < 6) throw new ApiError(400, 'รหัสผ่านต้องมีอย่างน้อย 6 ตัวอักษร');
+    if (!displayName) throw new ApiError(400, 'กรุณาระบุชื่อที่ใช้แสดง');
+    const exists = await db.get('SELECT id FROM Users WHERE username = ?', [username]);
+    if (exists) throw new ApiError(409, 'ชื่อผู้ใช้นี้ถูกใช้งานแล้ว กรุณาเลือกชื่ออื่น');
+    const { hash, salt } = hashPassword(password);
+    const result = await db.run(
+      `INSERT INTO Users (username, password_hash, password_salt, display_name, avatar, last_login_at)
+       VALUES (?, ?, ?, ?, ?, datetime('now'))`,
+      [username, hash, salt, displayName, avatar]
+    );
+    const token = await createSession(result.lastID);
+    const user = await db.get('SELECT * FROM Users WHERE id = ?', [result.lastID]);
+    broadcastActivity(`ยินดีต้อนรับนักปราชญ์คนใหม่ ${displayName}!`, '🎉');
+    notifyLeaderboard();
+    res.status(201).json({ token, user: publicUser(user) });
+  }));
+
+  app.post('/api/auth/login', wrap(async (req, res) => {
+    const username = String(req.body.username || '').trim();
+    const password = String(req.body.password || '');
+    const user = await db.get('SELECT * FROM Users WHERE username = ?', [username]);
+    if (!user || !verifyPassword(password, user.password_salt, user.password_hash)) {
+      throw new ApiError(401, 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง');
+    }
+    await db.run("UPDATE Users SET last_login_at = datetime('now') WHERE id = ?", [user.id]);
+    const token = await createSession(user.id);
+    res.json({ token, user: publicUser(user) });
+  }));
+
+  app.post('/api/auth/logout', requireAuth, wrap(async (req, res) => {
+    await db.run('DELETE FROM Sessions WHERE token = ?', [req.token]);
+    res.json({ ok: true });
+  }));
+
+  /* ---------------- Profile ---------------- */
+  async function inventoryKeys(userId) {
+    const rows = await db.all(
+      `SELECT s.item_key FROM UserInventory i JOIN ShopItems s ON s.id = i.item_id WHERE i.user_id = ?`,
+      [userId]
+    );
+    return rows.map((r) => r.item_key);
+  }
+
+  async function userRank(userId, xp) {
+    const r = await db.get('SELECT COUNT(*) + 1 AS rank FROM Users WHERE xp > ? AND id != ?', [xp, userId]);
+    return r.rank;
+  }
+
+  app.get('/api/me', requireAuth, wrap(async (req, res) => {
+    const [inventory, rank, recent] = await Promise.all([
+      inventoryKeys(req.user.id),
+      userRank(req.user.id, req.user.xp),
+      db.all(
+        `SELECT id, mode, subject, total_questions, correct_count, score_percent, xp_earned, coins_earned, created_at
+           FROM ExamHistory WHERE user_id = ? ORDER BY id DESC LIMIT 5`,
+        [req.user.id]
+      ),
+    ]);
+    res.json({ user: publicUser(req.user), inventory, rank, recentHistory: recent });
+  }));
+
+  app.put('/api/me/profile', requireAuth, wrap(async (req, res) => {
+    const displayName = String(req.body.displayName || '').trim().slice(0, 30);
+    const avatar = req.body.avatar;
+    if (!displayName) throw new ApiError(400, 'ชื่อที่ใช้แสดงต้องไม่เว้นว่าง');
+    if (!AVATARS.includes(avatar)) throw new ApiError(400, 'รูปโปรไฟล์ไม่ถูกต้อง');
+    await db.run('UPDATE Users SET display_name = ?, avatar = ? WHERE id = ?', [displayName, avatar, req.user.id]);
+    const user = await db.get('SELECT * FROM Users WHERE id = ?', [req.user.id]);
+    notifyLeaderboard();
+    res.json({ user: publicUser(user) });
+  }));
+
+  app.post('/api/me/equip', requireAuth, wrap(async (req, res) => {
+    const { category } = req.body;
+    const key = req.body.key || null;
+    const columns = { theme: 'equipped_theme', frame: 'equipped_frame', effect: 'equipped_effect', particle: 'equipped_particle', title: 'equipped_title' };
+    if (!columns[category]) throw new ApiError(400, 'ประเภทไอเทมไม่ถูกต้อง');
+
+    let value = key;
+    if (category === 'title') {
+      if (!key || !TITLE_MAP[key]) throw new ApiError(400, 'ไม่พบฉายานี้');
+      if (!TITLE_MAP[key].check(req.user)) throw new ApiError(403, 'คุณยังไม่ได้ปลดล็อกฉายานี้');
+    } else if (key) {
+      const item = await db.get('SELECT * FROM ShopItems WHERE item_key = ? AND category = ?', [key, category]);
+      if (!item) throw new ApiError(404, 'ไม่พบไอเทมนี้');
+      if (item.price > 0) {
+        const owned = await db.get('SELECT id FROM UserInventory WHERE user_id = ? AND item_id = ?', [req.user.id, item.id]);
+        if (!owned) throw new ApiError(403, 'คุณยังไม่ได้เป็นเจ้าของไอเทมนี้');
+      }
+    } else if (category === 'theme') {
+      value = 'theme_default';
+    }
+    await db.run(`UPDATE Users SET ${columns[category]} = ? WHERE id = ?`, [value, req.user.id]);
+    const user = await db.get('SELECT * FROM Users WHERE id = ?', [req.user.id]);
+    notifyLeaderboard();
+    res.json({ user: publicUser(user) });
+  }));
+
+  /* ---------------- Shop ---------------- */
+  app.get('/api/shop', wrap(async (req, res) => {
+    const items = await db.all('SELECT * FROM ShopItems ORDER BY category, sort_order');
+    const owned = req.user ? new Set(await inventoryKeys(req.user.id)) : new Set();
+    res.json({
+      categories: SHOP_CATEGORIES,
+      items: items.map((it) => ({
+        key: it.item_key, category: it.category, name: it.name, description: it.description,
+        price: it.price, rarity: it.rarity, preview: it.preview,
+        owned: it.price === 0 || owned.has(it.item_key),
+      })),
+    });
+  }));
+
+  app.post('/api/shop/buy', requireAuth, wrap(async (req, res) => {
+    const itemKey = String(req.body.itemKey || '');
+    const result = await db.transaction(async (tx) => {
+      const item = await tx.get('SELECT * FROM ShopItems WHERE item_key = ?', [itemKey]);
+      if (!item) throw new ApiError(404, 'ไม่พบสินค้านี้ในร้านค้า');
+      if (item.price === 0) throw new ApiError(400, 'ไอเทมนี้ใช้งานได้ฟรีอยู่แล้ว');
+      const owned = await tx.get('SELECT id FROM UserInventory WHERE user_id = ? AND item_id = ?', [req.user.id, item.id]);
+      if (owned) throw new ApiError(409, 'คุณมีไอเทมนี้อยู่แล้ว');
+      const user = await tx.get('SELECT coins FROM Users WHERE id = ?', [req.user.id]);
+      if (user.coins < item.price) {
+        throw new ApiError(400, `เหรียญนักปราชญ์ไม่พอ (ขาดอีก ${item.price - user.coins} เหรียญ)`);
+      }
+      await tx.run('UPDATE Users SET coins = coins - ? WHERE id = ?', [item.price, req.user.id]);
+      await tx.run('INSERT INTO UserInventory (user_id, item_id) VALUES (?, ?)', [req.user.id, item.id]);
+      if (req.body.equip) {
+        const col = { theme: 'equipped_theme', frame: 'equipped_frame', effect: 'equipped_effect', particle: 'equipped_particle' }[item.category];
+        await tx.run(`UPDATE Users SET ${col} = ? WHERE id = ?`, [item.item_key, req.user.id]);
+      }
+      return item;
+    });
+    const user = await db.get('SELECT * FROM Users WHERE id = ?', [req.user.id]);
+    if (result.rarity === 'legendary' || result.rarity === 'epic') {
+      broadcastActivity(`${user.display_name} ได้ครอบครอง "${result.name}"`, result.preview);
+    }
+    notifyLeaderboard();
+    res.json({ user: publicUser(user), item: { key: result.item_key, name: result.name }, inventory: await inventoryKeys(user.id) });
+  }));
+
+  /* ---------------- Exam engine ---------------- */
+  app.get('/api/questions/count', wrap(async (req, res) => {
+    const f = normalizeFilters({
+      ...req.query,
+      subcategories: req.query.subcategories ? String(req.query.subcategories).split(',').filter(Boolean) : [],
+    });
+    res.json(await countQuestions(f));
+  }));
+
+  app.post('/api/exam/start', requireAuth, wrap(async (req, res) => {
+    const mode = req.body.mode === 'mock' ? 'mock' : 'practice';
+    const f = normalizeFilters(req.body);
+    const count = clampInt(req.body.count, 1, 100, 10);
+    const { questions, notes } = await selectQuestions(f, count);
+    if (!questions.length) throw new ApiError(404, 'ไม่พบข้อสอบที่ตรงกับเงื่อนไข กรุณาปรับตัวกรองใหม่');
+    if (questions.length < count) notes.push(`คลังข้อสอบในหมวดนี้มีเพียง ${questions.length} ข้อ ระบบจึงจัดให้ครบเท่าที่มี`);
+    if (mode === 'mock') questions.sort((a, b) => a.difficulty - b.difficulty);
+
+    const minutes = clampInt(req.body.durationMin, 1, 300, Math.max(5, Math.ceil(questions.length * 1.5)));
+    const session = {
+      id: crypto.randomUUID(),
+      userId: req.user.id,
+      mode,
+      config: { ...f, count },
+      questions,
+      notes,
+      answers: {},
+      startedAt: Date.now(),
+      timeLimitSec: mode === 'mock' ? minutes * 60 : null,
+      earned: { xp: 0, coins: 0 },
+      finished: false,
+    };
+    examSessions.set(session.id, session);
+    res.json({
+      sessionId: session.id,
+      mode,
+      timeLimitSec: session.timeLimitSec,
+      startedAt: session.startedAt,
+      notes,
+      questions: questions.map(clientQuestion),
+    });
+  }));
+
+  // Practice mode: grade one question immediately
+  app.post('/api/exam/:id/answer', requireAuth, wrap(async (req, res) => {
+    const session = getOwnSession(req);
+    if (session.mode !== 'practice') throw new ApiError(400, 'โหมดสอบจำลองต้องส่งคำตอบพร้อมกันตอนท้าย');
+    const qid = Number(req.body.questionId);
+    const choice = Number(req.body.choice);
+    const question = session.questions.find((q) => q.id === qid);
+    if (!question) throw new ApiError(400, 'ข้อสอบนี้ไม่อยู่ในชุดปัจจุบัน');
+    if (Object.prototype.hasOwnProperty.call(session.answers, qid)) throw new ApiError(409, 'คุณตอบข้อนี้ไปแล้ว');
+    const nChoices = JSON.parse(question.choices).length;
+    if (!Number.isInteger(choice) || choice < 0 || choice >= nChoices) throw new ApiError(400, 'ตัวเลือกไม่ถูกต้อง');
+
+    session.answers[qid] = choice;
+    const correct = choice === question.correct_index;
+    const xp = correct ? xpForDifficulty(question.difficulty) : 1;
+    const coins = correct ? coinsForDifficulty(question.difficulty) : 0;
+    session.earned.xp += xp;
+    session.earned.coins += coins;
+
+    const grant = await db.transaction((tx) => grantRewards(tx, req.user.id, { xp, coins, ...statDeltaFor(question, correct) }));
+    announceProgress(grant.after, grant);
+    res.json({
+      correct,
+      correctIndex: question.correct_index,
+      explanation: question.explanation,
+      xpGained: xp,
+      coinsGained: coins,
+      levelUp: grant.levelAfter > grant.levelBefore ? grant.levelAfter : null,
+      newTitles: grant.newTitles,
+      user: publicUser(grant.after),
+    });
+  }));
+
+  // Practice mode: close the session and store history
+  app.post('/api/exam/:id/finish', requireAuth, wrap(async (req, res) => {
+    const session = getOwnSession(req);
+    if (session.mode !== 'practice') throw new ApiError(400, 'ใช้ /submit สำหรับโหมดสอบจำลอง');
+    session.finished = true;
+    const timeSpent = req.body.timeSpent && typeof req.body.timeSpent === 'object' ? req.body.timeSpent : {};
+    const elapsed = Math.round((Date.now() - session.startedAt) / 1000);
+    const answeredIds = new Set(Object.keys(session.answers).map(Number));
+    // Only include questions the user actually attempted in the practice report
+    const attempted = { ...session, questions: session.questions.filter((q) => answeredIds.has(q.id)) };
+    if (!attempted.questions.length) {
+      examSessions.delete(session.id);
+      return res.json({ historyId: null, report: null, xpEarned: 0, coinsEarned: 0 });
+    }
+    const report = buildReport(attempted, session.answers, timeSpent, [], elapsed);
+    report.mode = 'practice';
+    const historyId = await db.transaction((tx) => saveHistory(tx, attempted, report, session.earned.xp, session.earned.coins));
+    examSessions.delete(session.id);
+    const user = await db.get('SELECT * FROM Users WHERE id = ?', [req.user.id]);
+    return res.json({ historyId, report, xpEarned: session.earned.xp, coinsEarned: session.earned.coins, user: publicUser(user) });
+  }));
+
+  // Mock exam: grade everything at once
+  app.post('/api/exam/:id/submit', requireAuth, wrap(async (req, res) => {
+    const session = getOwnSession(req);
+    if (session.mode !== 'mock') throw new ApiError(400, 'ใช้ /finish สำหรับโหมดฝึกทำโจทย์');
+    session.finished = true;
+
+    const rawAnswers = req.body.answers && typeof req.body.answers === 'object' ? req.body.answers : {};
+    const answers = {};
+    for (const q of session.questions) {
+      const v = rawAnswers[q.id];
+      if (v !== null && v !== undefined && Number.isInteger(Number(v))) answers[q.id] = Number(v);
+    }
+    const timeSpent = req.body.timeSpent && typeof req.body.timeSpent === 'object' ? req.body.timeSpent : {};
+    const flagged = Array.isArray(req.body.flagged) ? req.body.flagged.map(Number) : [];
+    const elapsed = Math.min(Math.round((Date.now() - session.startedAt) / 1000), session.timeLimitSec);
+    const report = buildReport(session, answers, timeSpent, flagged, elapsed);
+    report.mode = 'mock';
+
+    // Rewards
+    let xp = 0; let coins = 0;
+    let delta = {};
+    for (const q of session.questions) {
+      const ok = answers[q.id] === q.correct_index;
+      if (ok) {
+        xp += Math.round(xpForDifficulty(q.difficulty) * MOCK_MULTIPLIER);
+        coins += Math.round(coinsForDifficulty(q.difficulty) * MOCK_MULTIPLIER);
+      }
+      if (answers[q.id] !== undefined) delta = addDelta(delta, statDeltaFor(q, ok));
+    }
+    const { total, percent, points } = report.summary;
+    const bonus = { completionCoins: 0, perfectXp: 0 };
+    if (total >= 5) bonus.completionCoins = Math.round(percent / 10) * 2;
+    if (total >= 5 && percent === 100) bonus.perfectXp = Math.round(xp * 0.25);
+    xp += bonus.perfectXp;
+    coins += bonus.completionCoins;
+    report.rewards = { xp, coins, bonus, multiplier: MOCK_MULTIPLIER };
+
+    const { grant, historyId } = await db.transaction(async (tx) => {
+      const g = await grantRewards(tx, req.user.id, {
+        ...delta, xp, coins,
+        mockPoints: points,
+        mockPercent: total >= 5 ? percent : 0,
+        mockCompleted: true,
+      });
+      const hid = await saveHistory(tx, session, report, xp, coins);
+      return { grant: g, historyId: hid };
+    });
+    examSessions.delete(session.id);
+    announceProgress(grant.after, grant);
+    if (total >= 5 && percent >= 80) {
+      broadcastActivity(`${grant.after.display_name} ทำคะแนนสอบจำลองได้ ${percent}%!`, '📝');
+    }
+    res.json({
+      historyId,
+      report,
+      xpEarned: xp,
+      coinsEarned: coins,
+      levelUp: grant.levelAfter > grant.levelBefore ? grant.levelAfter : null,
+      newTitles: grant.newTitles,
+      user: publicUser(grant.after),
+    });
+  }));
+
+  /* ---------------- History ---------------- */
+  app.get('/api/history', requireAuth, wrap(async (req, res) => {
+    const rows = await db.all(
+      `SELECT id, mode, subject, subcategories, education_level, exam_type, difficulty_min, difficulty_max,
+              total_questions, correct_count, score_percent, score_points, time_limit_sec, time_spent_sec,
+              xp_earned, coins_earned, created_at
+         FROM ExamHistory WHERE user_id = ? ORDER BY id DESC LIMIT 100`,
+      [req.user.id]
+    );
+    res.json({ history: rows.map((r) => ({ ...r, subcategories: JSON.parse(r.subcategories) })) });
+  }));
+
+  app.get('/api/history/:id', requireAuth, wrap(async (req, res) => {
+    const row = await db.get('SELECT * FROM ExamHistory WHERE id = ?', [req.params.id]);
+    if (!row || (row.user_id !== req.user.id && req.user.role !== 'admin')) throw new ApiError(404, 'ไม่พบประวัติการสอบนี้');
+    res.json({ ...row, subcategories: JSON.parse(row.subcategories), details: JSON.parse(row.details) });
+  }));
+
+  /* ---------------- Leaderboard ---------------- */
+  app.get('/api/leaderboard', wrap(async (req, res) => {
+    const sorts = {
+      xp: 'xp DESC, id ASC',
+      level: 'level DESC, xp DESC, id ASC',
+      hardest: 'hardest_cleared DESC, xp DESC, id ASC',
+      mock: 'best_mock_points DESC, best_mock_percent DESC, xp DESC, id ASC',
+    };
+    const sort = sorts[req.query.sort] ? req.query.sort : 'xp';
+    const rows = await db.all(
+      `SELECT id, username, display_name, avatar, role, xp, level, hardest_cleared, best_mock_points, best_mock_percent,
+              total_correct, total_answered, mock_count, equipped_title, equipped_theme, equipped_frame, equipped_effect
+         FROM Users ORDER BY ${sorts[sort]} LIMIT 100`
+    );
+    const themes = Object.fromEntries((await db.all("SELECT item_key, name, preview FROM ShopItems WHERE category = 'theme'"))
+      .map((t) => [t.item_key, t]));
+    res.json({
+      sort,
+      onlineUserIds: [...onlineUsers.keys()],
+      entries: rows.map((r, i) => ({
+        rank: i + 1,
+        id: r.id,
+        username: r.username,
+        displayName: r.display_name,
+        avatar: r.avatar,
+        role: r.role,
+        xp: r.xp,
+        level: r.level,
+        hardestCleared: r.hardest_cleared,
+        bestMockPoints: r.best_mock_points,
+        bestMockPercent: r.best_mock_percent,
+        accuracy: r.total_answered ? Math.round((r.total_correct / r.total_answered) * 100) : 0,
+        mockCount: r.mock_count,
+        title: TITLE_MAP[r.equipped_title] ? { key: r.equipped_title, name: TITLE_MAP[r.equipped_title].name, icon: TITLE_MAP[r.equipped_title].icon } : null,
+        theme: themes[r.equipped_theme] ? { key: r.equipped_theme, name: themes[r.equipped_theme].name, icon: themes[r.equipped_theme].preview } : null,
+        frame: r.equipped_frame,
+        effect: r.equipped_effect,
+      })),
+    });
+  }));
+
+  /* ---------------- Admin: question management & DB inspection ---------------- */
+  registerDbDumpRoute(app, db, canReadDump);
+
+  function validateQuestion(q, idx) {
+    const where = `ข้อที่ ${idx + 1}: `;
+    if (!q || typeof q !== 'object') throw new ApiError(400, `${where}รูปแบบข้อมูลไม่ถูกต้อง`);
+    if (!SUBJECTS[q.subject]) throw new ApiError(400, `${where}subject ไม่ถูกต้อง (${Object.keys(SUBJECTS).join(', ')})`);
+    if (!SUBJECTS[q.subject].subcategories[q.subcategory]) {
+      throw new ApiError(400, `${where}subcategory ไม่ถูกต้องสำหรับวิชา ${q.subject} (${Object.keys(SUBJECTS[q.subject].subcategories).join(', ')})`);
+    }
+    if (!EDUCATION_LEVELS.some((l) => l.key === q.educationLevel)) throw new ApiError(400, `${where}educationLevel ไม่ถูกต้อง`);
+    if (!EXAM_TYPES.some((t) => t.key === q.examType)) throw new ApiError(400, `${where}examType ไม่ถูกต้อง`);
+    const difficulty = Number(q.difficulty);
+    if (!Number.isInteger(difficulty) || difficulty < 1 || difficulty > 10) throw new ApiError(400, `${where}difficulty ต้องเป็นจำนวนเต็ม 1–10`);
+    if (!q.text || typeof q.text !== 'string') throw new ApiError(400, `${where}ต้องมีโจทย์ (text)`);
+    if (!Array.isArray(q.choices) || q.choices.length < 2 || q.choices.length > 6 || q.choices.some((c) => typeof c !== 'string' || !c.trim())) {
+      throw new ApiError(400, `${where}choices ต้องเป็นอาร์เรย์ข้อความ 2–6 ตัวเลือก`);
+    }
+    const correctIndex = Number(q.correctIndex);
+    if (!Number.isInteger(correctIndex) || correctIndex < 0 || correctIndex >= q.choices.length) {
+      throw new ApiError(400, `${where}correctIndex ต้องอยู่ระหว่าง 0 ถึง ${q.choices.length - 1}`);
+    }
+    if (!q.explanation || typeof q.explanation !== 'string') throw new ApiError(400, `${where}ต้องมีคำอธิบายเฉลย (explanation)`);
+    return { ...q, difficulty, correctIndex };
+  }
+
+  app.get('/api/admin/questions', requireAdmin, wrap(async (req, res) => {
+    const rows = await db.all('SELECT * FROM Questions ORDER BY id DESC');
+    res.json({ questions: rows.map((r) => ({ ...r, choices: JSON.parse(r.choices) })) });
+  }));
+
+  // Accepts a single question object or an array (bulk JSON import)
+  app.post('/api/admin/questions', requireAdmin, wrap(async (req, res) => {
+    const list = Array.isArray(req.body) ? req.body : (Array.isArray(req.body.questions) ? req.body.questions : [req.body]);
+    if (!list.length) throw new ApiError(400, 'ไม่มีข้อสอบที่จะเพิ่ม');
+    if (list.length > 500) throw new ApiError(400, 'นำเข้าได้สูงสุดครั้งละ 500 ข้อ');
+    const valid = list.map(validateQuestion);
+    const ids = await db.transaction(async (tx) => {
+      const out = [];
+      for (const q of valid) {
+        const r = await tx.run(
+          `INSERT INTO Questions (subject, subcategory, education_level, exam_type, difficulty, question_text, passage, choices, correct_index, explanation, source, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [q.subject, q.subcategory, q.educationLevel, q.examType, q.difficulty, q.text.trim(), q.passage || null,
+            JSON.stringify(q.choices.map((c) => c.trim())), q.correctIndex, q.explanation.trim(), q.source || 'เพิ่มโดยผู้ดูแลระบบ',
+            req.user ? req.user.id : null]
+        );
+        out.push(r.lastID);
+      }
+      return out;
+    });
+    res.status(201).json({ inserted: ids.length, ids });
+  }));
+
+  app.delete('/api/admin/questions/:id', requireAdmin, wrap(async (req, res) => {
+    const r = await db.run('DELETE FROM Questions WHERE id = ?', [req.params.id]);
+    if (!r.changes) throw new ApiError(404, 'ไม่พบข้อสอบนี้');
+    res.json({ deleted: true });
+  }));
+
+  /* ---------------- Static SPA ---------------- */
+  app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] }));
+  app.use('/api', (req, res) => res.status(404).json({ error: 'ไม่พบ API ที่ร้องขอ' }));
+  app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
+
+  /* ---------------- Error handler ---------------- */
+  // eslint-disable-next-line no-unused-vars
+  app.use((err, req, res, next) => {
+    if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'รูปแบบ JSON ไม่ถูกต้อง' });
+    const status = err.status || 500;
+    if (status >= 500) console.error('[error]', err);
+    return res.status(status).json({ error: status >= 500 ? 'เกิดข้อผิดพลาดภายในเซิร์ฟเวอร์ กรุณาลองใหม่อีกครั้ง' : err.message });
+  });
+
+  server.listen(PORT, () => {
+    console.log(`[server] ScholarQuest running at http://localhost:${PORT}`);
+    console.log(`[server] DB dump: http://localhost:${PORT}/api/admin/db-dump ${DB_DUMP_OPEN ? '(open - dev mode)' : '(admin only / ?key=ADMIN_KEY)'}`);
+  });
+
+  const shutdown = () => {
+    console.log('\n[server] shutting down...');
+    io.close();
+    server.close(() => db.db.close(() => process.exit(0)));
+    setTimeout(() => process.exit(0), 3000).unref();
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+main().catch((err) => {
+  console.error('[fatal]', err);
+  process.exit(1);
+});
