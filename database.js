@@ -2,21 +2,39 @@
  * database.js
  * SQLite initialization, schema, promise helpers and seed data
  * (shop items, admin account and the Thai question bank).
+ *
+ * Two storage backends share one interface (run / get / all / exec / batch / transaction / close):
+ *  - Local SQLite file via `sqlite3` (default, e.g. `exam_platform.db`)
+ *  - Turso / libSQL cloud database via `@libsql/client` when TURSO_DATABASE_URL is set
+ *    (used on hosts like Render whose free tier has no persistent disk).
  */
 const path = require('path');
 const crypto = require('crypto');
 const sqlite3 = require('sqlite3');
 
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'exam_platform.db');
+const TURSO_URL = process.env.TURSO_DATABASE_URL || '';
+const TURSO_TOKEN = process.env.TURSO_AUTH_TOKEN || '';
+
+/** Serializes all queries so transactions never interleave with other requests. */
+class Serialized {
+  constructor() { this._lock = Promise.resolve(); }
+  _withLock(fn) {
+    const result = this._lock.then(() => fn());
+    this._lock = result.catch(() => {});
+    return result;
+  }
+}
 
 /* ------------------------------------------------------------------ */
-/* Promise wrapper with a simple mutex so transactions never interleave */
+/* Backend 1: local SQLite file (sqlite3)                              */
 /* ------------------------------------------------------------------ */
-class Database {
+class SqliteFileDatabase extends Serialized {
   constructor(file) {
+    super();
+    this.kind = 'sqlite-file';
     this.file = file;
     this.db = new sqlite3.Database(file);
-    this._lock = Promise.resolve();
   }
 
   _raw(method, sql, params = []) {
@@ -32,12 +50,6 @@ class Database {
     });
   }
 
-  _withLock(fn) {
-    const result = this._lock.then(() => fn());
-    this._lock = result.catch(() => {});
-    return result;
-  }
-
   run(sql, params) { return this._withLock(() => this._raw('run', sql, params)); }
   get(sql, params) { return this._withLock(() => this._raw('get', sql, params)); }
   all(sql, params) { return this._withLock(() => this._raw('all', sql, params)); }
@@ -46,6 +58,15 @@ class Database {
     return this._withLock(() => new Promise((resolve, reject) => {
       this.db.exec(sql, (err) => (err ? reject(err) : resolve()));
     }));
+  }
+
+  /** Runs [sql, params] pairs atomically; returns one { lastID, changes } per statement. */
+  batch(statements) {
+    return this.transaction(async (tx) => {
+      const out = [];
+      for (const [sql, params] of statements) out.push(await tx.run(sql, params));
+      return out;
+    });
   }
 
   /** Runs fn(tx) inside BEGIN/COMMIT; all other queries wait until it finishes. */
@@ -67,6 +88,83 @@ class Database {
       }
     });
   }
+
+  close() { return new Promise((resolve) => this.db.close(() => resolve())); }
+}
+
+/* ------------------------------------------------------------------ */
+/* Backend 2: Turso / libSQL (@libsql/client)                          */
+/* ------------------------------------------------------------------ */
+const toArgs = (params = []) => params.map((v) => (v === undefined ? null : v));
+const toRunResult = (rs) => ({
+  lastID: rs.lastInsertRowid === undefined || rs.lastInsertRowid === null ? undefined : Number(rs.lastInsertRowid),
+  changes: rs.rowsAffected,
+});
+const toRows = (rs) => rs.rows.map((row) => {
+  const obj = {};
+  rs.columns.forEach((col, i) => {
+    const v = row[i];
+    obj[col] = typeof v === 'bigint' ? Number(v) : v;
+  });
+  return obj;
+});
+const executor = (target) => ({
+  run: async (sql, params) => toRunResult(await target.execute({ sql, args: toArgs(params) })),
+  get: async (sql, params) => toRows(await target.execute({ sql, args: toArgs(params) }))[0],
+  all: async (sql, params) => toRows(await target.execute({ sql, args: toArgs(params) })),
+});
+
+class LibsqlDatabase extends Serialized {
+  constructor(url, authToken) {
+    super();
+    // Loaded lazily so local-only setups never need the package at runtime
+    // eslint-disable-next-line global-require
+    const { createClient } = require('@libsql/client');
+    this.kind = 'libsql';
+    this.file = url.replace(/\?.*$/, '');
+    this.client = createClient({ url, authToken: authToken || undefined });
+    this._exec = executor(this.client);
+  }
+
+  run(sql, params) { return this._withLock(() => this._exec.run(sql, params)); }
+  get(sql, params) { return this._withLock(() => this._exec.get(sql, params)); }
+  all(sql, params) { return this._withLock(() => this._exec.all(sql, params)); }
+
+  exec(sql) {
+    // journal_mode / foreign_keys pragmas are managed by the server on Turso
+    const cleaned = sql.split('\n').filter((line) => !/^\s*PRAGMA\b/i.test(line)).join('\n');
+    return this._withLock(() => this.client.executeMultiple(cleaned));
+  }
+
+  batch(statements) {
+    return this._withLock(async () => {
+      const results = await this.client.batch(statements.map(([sql, params]) => ({ sql, args: toArgs(params) })), 'write');
+      return results.map(toRunResult);
+    });
+  }
+
+  transaction(fn) {
+    return this._withLock(async () => {
+      const tx = await this.client.transaction('write');
+      try {
+        const out = await fn(executor(tx));
+        await tx.commit();
+        return out;
+      } catch (err) {
+        await tx.rollback().catch(() => {});
+        throw err;
+      } finally {
+        tx.close();
+      }
+    });
+  }
+
+  close() { this.client.close(); return Promise.resolve(); }
+}
+
+function openDatabase() {
+  if (TURSO_URL) return new LibsqlDatabase(TURSO_URL, TURSO_TOKEN);
+  return new SqliteFileDatabase(DB_PATH);
 }
 
 /* ------------------------------------------------------------------ */
@@ -185,6 +283,14 @@ CREATE TABLE IF NOT EXISTS UserInventory (
   item_id       INTEGER NOT NULL REFERENCES ShopItems(id) ON DELETE CASCADE,
   purchased_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE (user_id, item_id)
+);
+
+CREATE TABLE IF NOT EXISTS ExamSessions (
+  id          TEXT PRIMARY KEY,
+  user_id     INTEGER NOT NULL REFERENCES Users(id) ON DELETE CASCADE,
+  mode        TEXT NOT NULL,
+  data        TEXT NOT NULL,
+  started_at  INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_questions_filter ON Questions(subject, subcategory, difficulty);
@@ -554,36 +660,36 @@ const QUESTIONS = [
 /* Init                                                                */
 /* ------------------------------------------------------------------ */
 async function seedShop(db) {
-  for (let i = 0; i < SHOP_ITEMS.length; i += 1) {
-    const it = SHOP_ITEMS[i];
-    await db.run(
-      `INSERT INTO ShopItems (item_key, category, name, description, price, rarity, preview, sort_order)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(item_key) DO UPDATE SET category=excluded.category, name=excluded.name,
-         description=excluded.description, price=excluded.price, rarity=excluded.rarity,
-         preview=excluded.preview, sort_order=excluded.sort_order`,
-      [it.key, it.cat, it.name, it.desc, it.price, it.rarity, it.preview, i]
-    );
-  }
+  await db.batch(SHOP_ITEMS.map((it, i) => [
+    `INSERT INTO ShopItems (item_key, category, name, description, price, rarity, preview, sort_order)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(item_key) DO UPDATE SET category=excluded.category, name=excluded.name,
+       description=excluded.description, price=excluded.price, rarity=excluded.rarity,
+       preview=excluded.preview, sort_order=excluded.sort_order`,
+    [it.key, it.cat, it.name, it.desc, it.price, it.rarity, it.preview, i],
+  ]));
 }
 
 async function seedQuestions(db) {
-  let inserted = 0;
-  for (const q of QUESTIONS) {
-    const res = await db.run(
-      `INSERT OR IGNORE INTO Questions
-        (seed_key, subject, subcategory, education_level, exam_type, difficulty, question_text, passage, choices, correct_index, explanation, source)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [q.k, q.s, q.c, q.l, q.t, q.d, q.q, q.p || null, JSON.stringify(q.ch), q.a, q.e, q.src || 'คลังข้อสอบมาตรฐาน']
-    );
-    inserted += res.changes;
-  }
-  return inserted;
+  const results = await db.batch(QUESTIONS.map((q) => [
+    `INSERT OR IGNORE INTO Questions
+      (seed_key, subject, subcategory, education_level, exam_type, difficulty, question_text, passage, choices, correct_index, explanation, source)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [q.k, q.s, q.c, q.l, q.t, q.d, q.q, q.p || null, JSON.stringify(q.ch), q.a, q.e, q.src || 'คลังข้อสอบมาตรฐาน'],
+  ]));
+  return results.reduce((n, r) => n + r.changes, 0);
 }
 
 async function seedAdmin(db) {
   const existing = await db.get('SELECT id FROM Users WHERE username = ?', ['admin']);
-  if (existing) return false;
+  if (existing) {
+    // Changing ADMIN_PASSWORD on the host and restarting updates the admin password
+    if (process.env.ADMIN_PASSWORD) {
+      const { hash, salt } = hashPassword(process.env.ADMIN_PASSWORD);
+      await db.run('UPDATE Users SET password_hash = ?, password_salt = ? WHERE id = ?', [hash, salt, existing.id]);
+    }
+    return false;
+  }
   const password = process.env.ADMIN_PASSWORD || 'admin1234';
   const { hash, salt } = hashPassword(password);
   await db.run(
@@ -595,14 +701,14 @@ async function seedAdmin(db) {
 }
 
 async function initDatabase() {
-  const db = new Database(DB_PATH);
+  const db = openDatabase();
   await db.exec(SCHEMA);
   await seedShop(db);
   const added = await seedQuestions(db);
   const adminCreated = await seedAdmin(db);
   await db.run("DELETE FROM Sessions WHERE expires_at < datetime('now')");
   const { n } = await db.get('SELECT COUNT(*) AS n FROM Questions');
-  console.log(`[db] ${DB_PATH} ready - ${n} questions (${added} newly seeded)`);
+  console.log(`[db] ${db.kind === 'libsql' ? 'Turso/libSQL' : 'SQLite file'} ${db.file} ready - ${n} questions (${added} newly seeded)`);
   if (adminCreated) {
     console.log(`[db] admin account created -> username: admin / password: ${process.env.ADMIN_PASSWORD ? '(ADMIN_PASSWORD env)' : 'admin1234'}  (change it!)`);
   }
@@ -612,7 +718,7 @@ async function initDatabase() {
 /* ------------------------------------------------------------------ */
 /* Admin / Debug database dump                                         */
 /* ------------------------------------------------------------------ */
-const DUMP_TABLES = ['Users', 'ExamHistory', 'UserInventory', 'ShopItems', 'Questions', 'Sessions'];
+const DUMP_TABLES = ['Users', 'ExamHistory', 'UserInventory', 'ShopItems', 'Questions', 'Sessions', 'ExamSessions'];
 const JSON_COLUMNS = { Questions: ['choices'], ExamHistory: ['details', 'subcategories'] };
 
 async function dumpDatabase(db, { includeDetails = false } = {}) {
@@ -626,6 +732,8 @@ async function dumpDatabase(db, { includeDetails = false } = {}) {
         out.password_salt = '[redacted]';
       }
       if (table === 'Sessions') out.token = `${String(row.token).slice(0, 6)}…[redacted]`;
+      // In-progress exams contain answer keys, so only a summary is shown
+      if (table === 'ExamSessions') out.data = '[hidden - contains answer keys]';
       for (const col of JSON_COLUMNS[table] || []) {
         if (col === 'details' && !includeDetails) {
           out.details = '[omitted - add ?details=1 to include]';

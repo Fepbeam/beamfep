@@ -184,6 +184,7 @@ async function main() {
   const io = new Server(server);
 
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
 
   /* ---------------- Authentication middleware ---------------- */
@@ -398,18 +399,24 @@ async function main() {
     choices: JSON.parse(q.choices),
   });
 
-  /* ---------------- In-memory exam sessions ---------------- */
-  const examSessions = new Map();
-  setInterval(() => {
-    const now = Date.now();
-    for (const [id, s] of examSessions) if (now - s.startedAt > EXAM_SESSION_TTL_MS) examSessions.delete(id);
-  }, 10 * 60 * 1000).unref();
+  /* ---------------- Exam sessions (persisted, survive restarts) ---------------- */
+  const purgeExpiredSessions = () => db.run('DELETE FROM ExamSessions WHERE started_at < ?', [Date.now() - EXAM_SESSION_TTL_MS])
+    .catch((err) => console.error('[exam] purge failed', err.message));
+  purgeExpiredSessions();
+  setInterval(purgeExpiredSessions, 10 * 60 * 1000).unref();
 
-  function getOwnSession(req) {
-    const s = examSessions.get(req.params.id);
-    if (!s || s.userId !== req.user.id) throw new ApiError(404, 'ไม่พบชุดข้อสอบนี้ หรือหมดเวลาแล้ว กรุณาเริ่มใหม่');
-    if (s.finished) throw new ApiError(409, 'ชุดข้อสอบนี้ส่งคำตอบไปแล้ว');
-    return s;
+  const sessionData = (s) => JSON.stringify({
+    config: s.config, questions: s.questions, notes: s.notes, answers: s.answers, earned: s.earned, timeLimitSec: s.timeLimitSec,
+  });
+
+  /** Loads an in-progress exam owned by the user (inside a transaction), or throws 404. */
+  async function loadOwnSession(tx, id, userId, expectedMode) {
+    const row = await tx.get('SELECT * FROM ExamSessions WHERE id = ?', [String(id)]);
+    if (!row || row.user_id !== userId) throw new ApiError(404, 'ไม่พบชุดข้อสอบนี้ หรือส่งคำตอบ/หมดเวลาไปแล้ว กรุณาเริ่มใหม่');
+    if (row.mode !== expectedMode) {
+      throw new ApiError(400, expectedMode === 'practice' ? 'โหมดสอบจำลองต้องส่งคำตอบพร้อมกันตอนท้าย' : 'ชุดนี้เป็นโหมดฝึกทำโจทย์');
+    }
+    return { ...JSON.parse(row.data), id: row.id, userId: row.user_id, mode: row.mode, startedAt: row.started_at };
   }
 
   /** Builds the analytics report stored in ExamHistory.details */
@@ -507,6 +514,8 @@ async function main() {
       dbDumpOpen: DB_DUMP_OPEN,
     });
   });
+
+  app.get('/healthz', (req, res) => res.json({ ok: true }));
 
   app.get('/api/stats', wrap(async (req, res) => {
     const [u, q, h] = await Promise.all([
@@ -696,9 +705,11 @@ async function main() {
       startedAt: Date.now(),
       timeLimitSec: mode === 'mock' ? minutes * 60 : null,
       earned: { xp: 0, coins: 0 },
-      finished: false,
     };
-    examSessions.set(session.id, session);
+    await db.run(
+      'INSERT INTO ExamSessions (id, user_id, mode, data, started_at) VALUES (?, ?, ?, ?, ?)',
+      [session.id, session.userId, mode, sessionData(session), session.startedAt]
+    );
     res.json({
       sessionId: session.id,
       mode,
@@ -711,24 +722,28 @@ async function main() {
 
   // Practice mode: grade one question immediately
   app.post('/api/exam/:id/answer', requireAuth, wrap(async (req, res) => {
-    const session = getOwnSession(req);
-    if (session.mode !== 'practice') throw new ApiError(400, 'โหมดสอบจำลองต้องส่งคำตอบพร้อมกันตอนท้าย');
     const qid = Number(req.body.questionId);
     const choice = Number(req.body.choice);
-    const question = session.questions.find((q) => q.id === qid);
-    if (!question) throw new ApiError(400, 'ข้อสอบนี้ไม่อยู่ในชุดปัจจุบัน');
-    if (Object.prototype.hasOwnProperty.call(session.answers, qid)) throw new ApiError(409, 'คุณตอบข้อนี้ไปแล้ว');
-    const nChoices = JSON.parse(question.choices).length;
-    if (!Number.isInteger(choice) || choice < 0 || choice >= nChoices) throw new ApiError(400, 'ตัวเลือกไม่ถูกต้อง');
+    // Load, grade, reward and save in one transaction so double clicks cannot be rewarded twice
+    const out = await db.transaction(async (tx) => {
+      const session = await loadOwnSession(tx, req.params.id, req.user.id, 'practice');
+      const question = session.questions.find((q) => q.id === qid);
+      if (!question) throw new ApiError(400, 'ข้อสอบนี้ไม่อยู่ในชุดปัจจุบัน');
+      if (Object.prototype.hasOwnProperty.call(session.answers, qid)) throw new ApiError(409, 'คุณตอบข้อนี้ไปแล้ว');
+      const nChoices = JSON.parse(question.choices).length;
+      if (!Number.isInteger(choice) || choice < 0 || choice >= nChoices) throw new ApiError(400, 'ตัวเลือกไม่ถูกต้อง');
 
-    session.answers[qid] = choice;
-    const correct = choice === question.correct_index;
-    const xp = correct ? xpForDifficulty(question.difficulty) : 1;
-    const coins = correct ? coinsForDifficulty(question.difficulty) : 0;
-    session.earned.xp += xp;
-    session.earned.coins += coins;
-
-    const grant = await db.transaction((tx) => grantRewards(tx, req.user.id, { xp, coins, ...statDeltaFor(question, correct) }));
+      const correct = choice === question.correct_index;
+      const xp = correct ? xpForDifficulty(question.difficulty) : 1;
+      const coins = correct ? coinsForDifficulty(question.difficulty) : 0;
+      session.answers[qid] = choice;
+      session.earned.xp += xp;
+      session.earned.coins += coins;
+      const grant = await grantRewards(tx, req.user.id, { xp, coins, ...statDeltaFor(question, correct) });
+      await tx.run('UPDATE ExamSessions SET data = ? WHERE id = ?', [sessionData(session), session.id]);
+      return { question, correct, xp, coins, grant };
+    });
+    const { question, correct, xp, coins, grant } = out;
     announceProgress(grant.after, grant);
     res.json({
       correct,
@@ -744,77 +759,76 @@ async function main() {
 
   // Practice mode: close the session and store history
   app.post('/api/exam/:id/finish', requireAuth, wrap(async (req, res) => {
-    const session = getOwnSession(req);
-    if (session.mode !== 'practice') throw new ApiError(400, 'ใช้ /submit สำหรับโหมดสอบจำลอง');
-    session.finished = true;
     const timeSpent = req.body.timeSpent && typeof req.body.timeSpent === 'object' ? req.body.timeSpent : {};
-    const elapsed = Math.round((Date.now() - session.startedAt) / 1000);
-    const answeredIds = new Set(Object.keys(session.answers).map(Number));
-    // Only include questions the user actually attempted in the practice report
-    const attempted = { ...session, questions: session.questions.filter((q) => answeredIds.has(q.id)) };
-    if (!attempted.questions.length) {
-      examSessions.delete(session.id);
-      return res.json({ historyId: null, report: null, xpEarned: 0, coinsEarned: 0 });
-    }
-    const report = buildReport(attempted, session.answers, timeSpent, [], elapsed);
-    report.mode = 'practice';
-    const historyId = await db.transaction((tx) => saveHistory(tx, attempted, report, session.earned.xp, session.earned.coins));
-    examSessions.delete(session.id);
+    const out = await db.transaction(async (tx) => {
+      const session = await loadOwnSession(tx, req.params.id, req.user.id, 'practice');
+      await tx.run('DELETE FROM ExamSessions WHERE id = ?', [session.id]);
+      const elapsed = Math.round((Date.now() - session.startedAt) / 1000);
+      const answeredIds = new Set(Object.keys(session.answers).map(Number));
+      // Only include questions the user actually attempted in the practice report
+      const attempted = { ...session, questions: session.questions.filter((q) => answeredIds.has(q.id)) };
+      if (!attempted.questions.length) return { historyId: null, report: null, earned: { xp: 0, coins: 0 } };
+      const report = buildReport(attempted, session.answers, timeSpent, [], elapsed);
+      report.mode = 'practice';
+      const historyId = await saveHistory(tx, attempted, report, session.earned.xp, session.earned.coins);
+      return { historyId, report, earned: session.earned };
+    });
     const user = await db.get('SELECT * FROM Users WHERE id = ?', [req.user.id]);
-    return res.json({ historyId, report, xpEarned: session.earned.xp, coinsEarned: session.earned.coins, user: publicUser(user) });
+    res.json({ historyId: out.historyId, report: out.report, xpEarned: out.earned.xp, coinsEarned: out.earned.coins, user: publicUser(user) });
   }));
 
   // Mock exam: grade everything at once
   app.post('/api/exam/:id/submit', requireAuth, wrap(async (req, res) => {
-    const session = getOwnSession(req);
-    if (session.mode !== 'mock') throw new ApiError(400, 'ใช้ /finish สำหรับโหมดฝึกทำโจทย์');
-    session.finished = true;
-
     const rawAnswers = req.body.answers && typeof req.body.answers === 'object' ? req.body.answers : {};
-    const answers = {};
-    for (const q of session.questions) {
-      const v = rawAnswers[q.id];
-      if (v !== null && v !== undefined && Number.isInteger(Number(v))) answers[q.id] = Number(v);
-    }
     const timeSpent = req.body.timeSpent && typeof req.body.timeSpent === 'object' ? req.body.timeSpent : {};
     const flagged = Array.isArray(req.body.flagged) ? req.body.flagged.map(Number) : [];
-    const elapsed = Math.min(Math.round((Date.now() - session.startedAt) / 1000), session.timeLimitSec);
-    const report = buildReport(session, answers, timeSpent, flagged, elapsed);
-    report.mode = 'mock';
 
-    // Rewards
-    let xp = 0; let coins = 0;
-    let delta = {};
-    for (const q of session.questions) {
-      const ok = answers[q.id] === q.correct_index;
-      if (ok) {
-        xp += Math.round(xpForDifficulty(q.difficulty) * MOCK_MULTIPLIER);
-        coins += Math.round(coinsForDifficulty(q.difficulty) * MOCK_MULTIPLIER);
+    const out = await db.transaction(async (tx) => {
+      const session = await loadOwnSession(tx, req.params.id, req.user.id, 'mock');
+      await tx.run('DELETE FROM ExamSessions WHERE id = ?', [session.id]);
+
+      const answers = {};
+      for (const q of session.questions) {
+        const v = rawAnswers[q.id];
+        if (v !== null && v !== undefined && Number.isInteger(Number(v))) answers[q.id] = Number(v);
       }
-      if (answers[q.id] !== undefined) delta = addDelta(delta, statDeltaFor(q, ok));
-    }
-    const { total, percent, points } = report.summary;
-    const bonus = { completionCoins: 0, perfectXp: 0 };
-    if (total >= 5) bonus.completionCoins = Math.round(percent / 10) * 2;
-    if (total >= 5 && percent === 100) bonus.perfectXp = Math.round(xp * 0.25);
-    xp += bonus.perfectXp;
-    coins += bonus.completionCoins;
-    report.rewards = { xp, coins, bonus, multiplier: MOCK_MULTIPLIER };
+      const elapsed = Math.min(Math.round((Date.now() - session.startedAt) / 1000), session.timeLimitSec);
+      const report = buildReport(session, answers, timeSpent, flagged, elapsed);
+      report.mode = 'mock';
 
-    const { grant, historyId } = await db.transaction(async (tx) => {
-      const g = await grantRewards(tx, req.user.id, {
+      // Rewards
+      let xp = 0; let coins = 0;
+      let delta = {};
+      for (const q of session.questions) {
+        const ok = answers[q.id] === q.correct_index;
+        if (ok) {
+          xp += Math.round(xpForDifficulty(q.difficulty) * MOCK_MULTIPLIER);
+          coins += Math.round(coinsForDifficulty(q.difficulty) * MOCK_MULTIPLIER);
+        }
+        if (answers[q.id] !== undefined) delta = addDelta(delta, statDeltaFor(q, ok));
+      }
+      const { total, percent, points } = report.summary;
+      const bonus = { completionCoins: 0, perfectXp: 0 };
+      if (total >= 5) bonus.completionCoins = Math.round(percent / 10) * 2;
+      if (total >= 5 && percent === 100) bonus.perfectXp = Math.round(xp * 0.25);
+      xp += bonus.perfectXp;
+      coins += bonus.completionCoins;
+      report.rewards = { xp, coins, bonus, multiplier: MOCK_MULTIPLIER };
+
+      const grant = await grantRewards(tx, req.user.id, {
         ...delta, xp, coins,
         mockPoints: points,
         mockPercent: total >= 5 ? percent : 0,
         mockCompleted: true,
       });
-      const hid = await saveHistory(tx, session, report, xp, coins);
-      return { grant: g, historyId: hid };
+      const historyId = await saveHistory(tx, session, report, xp, coins);
+      return { grant, historyId, report, xp, coins };
     });
-    examSessions.delete(session.id);
+
+    const { grant, historyId, report, xp, coins } = out;
     announceProgress(grant.after, grant);
-    if (total >= 5 && percent >= 80) {
-      broadcastActivity(`${grant.after.display_name} ทำคะแนนสอบจำลองได้ ${percent}%!`, '📝');
+    if (report.summary.total >= 5 && report.summary.percent >= 80) {
+      broadcastActivity(`${grant.after.display_name} ทำคะแนนสอบจำลองได้ ${report.summary.percent}%!`, '📝');
     }
     res.json({
       historyId,
@@ -968,7 +982,7 @@ async function main() {
   const shutdown = () => {
     console.log('\n[server] shutting down...');
     io.close();
-    server.close(() => db.db.close(() => process.exit(0)));
+    server.close(() => db.close().then(() => process.exit(0)));
     setTimeout(() => process.exit(0), 3000).unref();
   };
   process.on('SIGINT', shutdown);

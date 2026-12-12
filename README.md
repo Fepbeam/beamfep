@@ -12,17 +12,23 @@ node server.js
 Then open http://localhost:3000.
 
 - The database file `exam_platform.db` is created and seeded automatically on first start (71 Thai questions, 24 shop items).
-- A default admin account is created on first start: `admin` / `admin1234`. Set `ADMIN_PASSWORD` before the first start to choose a different password.
+- A default admin account is created on first start: `admin` / `admin1234`. Set `ADMIN_PASSWORD` to choose a different password (it is re-applied on every start).
 
 ## Environment variables
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `PORT` | `3000` | HTTP port |
-| `DB_PATH` | `./exam_platform.db` | SQLite file location |
-| `ADMIN_PASSWORD` | `admin1234` | Password for the seeded `admin` account |
+| `DB_PATH` | `./exam_platform.db` | SQLite file location (used when `TURSO_DATABASE_URL` is unset) |
+| `TURSO_DATABASE_URL` | *(empty)* | Use a Turso/libSQL cloud database instead of the local file, e.g. `libsql://name-org.turso.io` |
+| `TURSO_AUTH_TOKEN` | *(empty)* | Auth token for the Turso database |
+| `ADMIN_PASSWORD` | `admin1234` | Password for the seeded `admin` account. When set, it is re-applied on every start, so changing it changes the admin password |
 | `ADMIN_KEY` | *(empty)* | If set, admin APIs and the DB dump also accept `?key=<ADMIN_KEY>` or the `x-admin-key` header |
 | `NODE_ENV` | | Set to `production` to stop the DB dump being open to everyone |
+
+## Hosting 24/7
+
+See [DEPLOY_TH.md](DEPLOY_TH.md) for a step-by-step Thai guide. It covers free hosting on Render, with the data kept in Turso so it survives Render's ephemeral filesystem. In-progress exams are stored in the database too, so a restart or sleep in the middle of an exam doesn't lose it. `GET /healthz` can be used as the health check.
 
 ## Inspecting the database
 
@@ -48,5 +54,5 @@ curl -X POST http://localhost:3000/api/admin/questions \
 ## Files
 
 - `server.js`: API, auth, exam engine, rewards, shop, leaderboard and realtime events
-- `database.js`: schema, seed data and the db-dump route
+- `database.js`: storage backends (SQLite file or Turso), schema, seed data and the db-dump route
 - `public/`: the single-page frontend (`index.html`, `styles.css`, `app.js`)
