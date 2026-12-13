@@ -163,7 +163,20 @@ class LibsqlDatabase extends Serialized {
 }
 
 function openDatabase() {
-  if (TURSO_URL) return new LibsqlDatabase(TURSO_URL, TURSO_TOKEN);
+  if (TURSO_URL) {
+    const url = TURSO_URL.trim();
+    if (!/^(libsql|https?|wss?|file):/i.test(url)) {
+      throw new Error(
+        `TURSO_DATABASE_URL is not a database URL (got "${url.slice(0, 12)}..."). `
+        + 'It must look like libsql://<database>-<org>.<region>.turso.io '
+        + '/ ค่า TURSO_DATABASE_URL ไม่ถูกต้อง ต้องขึ้นต้นด้วย libsql:// (คัดลอกจากหน้าฐานข้อมูลใน Turso)'
+      );
+    }
+    if (/^(libsql|https?|wss?):/i.test(url) && !TURSO_TOKEN.trim()) {
+      throw new Error('TURSO_AUTH_TOKEN is empty / ยังไม่ได้ใส่ค่า TURSO_AUTH_TOKEN (โทเคนจาก Turso ขึ้นต้นด้วย eyJ)');
+    }
+    return new LibsqlDatabase(url, TURSO_TOKEN.trim());
+  }
   return new SqliteFileDatabase(DB_PATH);
 }
 
