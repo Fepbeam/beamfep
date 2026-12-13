@@ -23,7 +23,7 @@
 
    | ช่อง | ค่าที่ต้องใส่ |
    |---|---|
-   | Project name | `scholarquest` (ต้องตรงกับชื่อในไฟล์ `wrangler.jsonc`) |
+   | Project name | `beamfep` (ต้องตรงกับชื่อในไฟล์ `wrangler.jsonc`) |
    | Build command | เว้นว่างไว้ |
    | Deploy command | `npx wrangler deploy` (ค่าเริ่มต้น) |
    | Branch (ถ้ามีให้เลือก ปกติอยู่ใน Advanced settings) | `claude/lucid-keller-2fj3q0` |
@@ -32,13 +32,13 @@
 
 4. กด **Deploy** (หรือ **Save and Deploy**) แล้วรอ 1–3 นาที
    - ถ้าเป็นการใช้ Workers ครั้งแรก ระบบอาจให้ตั้งชื่อ **workers.dev subdomain** ก่อน ตั้งชื่ออะไรก็ได้ เช่นชื่อเล่นของคุณ
-5. เมื่อสำเร็จ จะได้ลิงก์เว็บหน้าตาประมาณ `https://scholarquest.ชื่อของคุณ.workers.dev`
+5. เมื่อสำเร็จ จะได้ลิงก์เว็บหน้าตาประมาณ `https://beamfep.ชื่อของคุณ.workers.dev`
 
 ## ขั้นที่ 3: ตั้งรหัสผ่านแอดมิน (สำคัญ)
 
 ถ้ายังไม่ได้ตั้งรหัส ระบบจะ**ยังไม่สร้างบัญชีแอดมิน** เพื่อความปลอดภัย
 
-1. เปิด Worker **scholarquest** แล้วไปที่ **Settings → Variables and Secrets**
+1. เปิด Worker **beamfep** แล้วไปที่ **Settings → Variables and Secrets**
 2. กด **Add** แล้วเพิ่มค่านี้
 
    | Type | Variable name | Value |
@@ -59,7 +59,7 @@
   ```sql
   SELECT id, username, display_name, level, xp, coins FROM Users ORDER BY xp DESC;
   ```
-- **ดู error:** Worker **scholarquest → Logs** (หรือ **Observability**)
+- **ดู error:** Worker **beamfep → Logs** (หรือ **Observability**)
 - **อัปเดตเว็บ:** push โค้ดขึ้น branch `claude/lucid-keller-2fj3q0` แล้ว Cloudflare จะ deploy ให้เอง
 
 ## ความแตกต่างจากตอนรันใน Codespaces
@@ -82,6 +82,6 @@
 | อาการ | วิธีแก้ |
 |---|---|
 | Build log ขึ้นเรื่อง `database_id` หรือ D1 สร้างไม่สำเร็จ | สร้างฐานข้อมูลเองที่ **Storage & Databases → D1 → Create** ตั้งชื่อ `scholarquest-db` แล้วกด **Retry deployment** (ถ้ายังไม่ได้ ส่ง Database ID มาให้ผู้พัฒนาใส่ใน `wrangler.jsonc`) |
-| ชื่อ Worker ไม่ตรงกับ `wrangler.jsonc` | ตั้ง Project name เป็น `scholarquest` |
+| ชื่อ Worker ไม่ตรงกับ `wrangler.jsonc` | ตั้ง Project name เป็น `beamfep` |
 | ล็อกอิน `admin` ไม่ได้ | ยังไม่ได้ตั้ง Secret `ADMIN_PASSWORD` ดูขั้นที่ 3 |
 | เว็บขึ้น error 1101 / 1102 | ดูรายละเอียดที่ Worker → Logs แล้วส่งภาพหน้าจอให้ผู้พัฒนา |
