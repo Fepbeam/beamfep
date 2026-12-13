@@ -44,6 +44,8 @@
     exam: null,
     lastResult: null,
     socket: null,
+    pollTimer: null,
+    lastActivityId: null,
     online: 0,
     onlineUserIds: new Set(),
     setup: { ...DEFAULT_SETUP, ...safeJSON(localStorage.getItem(SETUP_KEY)) },
@@ -458,7 +460,7 @@
   function forceLogout(message) {
     state.token = null; state.user = null; state.exam = null;
     localStorage.removeItem(TOKEN_KEY);
-    if (state.socket) { state.socket.disconnect(); state.socket = null; }
+    stopRealtime();
     stopTimer();
     showAuth();
     if (message) toast(message, 'error');
@@ -476,20 +478,71 @@
   /* ================================================================ */
   /* Realtime                                                          */
   /* ================================================================ */
-  function connectSocket() {
-    if (typeof io === 'undefined') return;
-    if (state.socket) state.socket.disconnect();
-    state.socket = io({ auth: { token: state.token } });
-    state.socket.on('presence', (p) => {
-      state.online = p.online;
-      state.onlineUserIds = new Set(p.onlineUserIds);
-      $('#online-count').textContent = fmt(p.online);
-      if (state.view === 'leaderboard') $$('[data-online-user]').forEach((el) => el.classList.toggle('hidden', !state.onlineUserIds.has(Number(el.dataset.onlineUser))));
+  // Node server: Socket.io pushes updates. Cloudflare Workers: poll every few seconds.
+  const POLL_MS = 15000;
+
+  function loadScript(src) {
+    return new Promise((resolve, reject) => {
+      const el = document.createElement('script');
+      el.src = src;
+      el.onload = resolve;
+      el.onerror = () => reject(new Error(`load failed: ${src}`));
+      document.head.appendChild(el);
     });
-    state.socket.on('leaderboard:update', () => {
+  }
+
+  function applyPresence(online, ids) {
+    state.online = online;
+    state.onlineUserIds = new Set(ids);
+    $('#online-count').textContent = fmt(online);
+    if (state.view === 'leaderboard') $$('[data-online-user]').forEach((el) => el.classList.toggle('hidden', !state.onlineUserIds.has(Number(el.dataset.onlineUser))));
+  }
+
+  function stopRealtime() {
+    if (state.socket) { state.socket.disconnect(); state.socket = null; }
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+    state.lastActivityId = null;
+  }
+
+  async function connectSocket() {
+    stopRealtime();
+    if (state.meta.realtime === 'socket') {
+      try {
+        if (typeof io === 'undefined') await loadScript('/socket.io/socket.io.js');
+        state.socket = io({ auth: { token: state.token } });
+        state.socket.on('presence', (p) => applyPresence(p.online, p.onlineUserIds));
+        state.socket.on('leaderboard:update', () => {
+          if (state.view === 'leaderboard') loadLeaderboard(false);
+        });
+        state.socket.on('activity', showActivity);
+        return;
+      } catch (e) {
+        /* fall back to polling */
+      }
+    }
+    startPolling();
+  }
+
+  async function pollOnce() {
+    if (!state.token || document.hidden) return;
+    try {
+      const p = await api('/api/presence', { method: 'POST' });
+      applyPresence(p.online, p.onlineUserIds);
+      if (state.lastActivityId === null) {
+        state.lastActivityId = p.latestActivityId; // don't replay old events on first poll
+      } else if (p.latestActivityId > state.lastActivityId) {
+        const { activity } = await api(`/api/activity?after=${state.lastActivityId}`);
+        state.lastActivityId = p.latestActivityId;
+        activity.slice(-3).forEach(showActivity);
+      }
       if (state.view === 'leaderboard') loadLeaderboard(false);
-    });
-    state.socket.on('activity', showActivity);
+    } catch (e) { /* temporary network issue: try again next tick */ }
+  }
+
+  function startPolling() {
+    pollOnce();
+    state.pollTimer = setInterval(pollOnce, POLL_MS);
   }
 
   /* ================================================================ */
@@ -1305,7 +1358,7 @@
     $('#view').innerHTML = `
       <div class="row-between mb">
         <div class="tabs" id="lb-tabs">${Object.entries(LB_SORTS).map(([k, v]) => `<button class="tab ${state.leaderboardSort === k ? 'active' : ''}" data-sort="${k}">${v.label}</button>`).join('')}</div>
-        <span class="small muted">🔴 อัปเดตแบบเรียลไทม์</span>
+        <span class="small muted">🔴 ${state.meta.realtime === 'socket' ? 'อัปเดตแบบเรียลไทม์' : 'อัปเดตอัตโนมัติทุก 15 วินาที'}</span>
       </div>
       <div id="lb-content">${loadingHTML()}</div>`;
     $$('#lb-tabs .tab').forEach((t) => t.addEventListener('click', () => {

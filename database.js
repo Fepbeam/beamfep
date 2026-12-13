@@ -1,208 +1,42 @@
 /**
  * database.js
- * SQLite initialization, schema, promise helpers and seed data
- * (shop items, admin account and the Thai question bank).
+ * Schema, seed data (shop items, admin account, Thai question bank), password
+ * hashing, database initialization and the /api/admin/db-dump route.
  *
- * Two storage backends share one interface (run / get / all / exec / batch / transaction / close):
- *  - Local SQLite file via `sqlite3` (default, e.g. `exam_platform.db`)
- *  - Turso / libSQL cloud database via `@libsql/client` when TURSO_DATABASE_URL is set
- *    (used on hosts like Render whose free tier has no persistent disk).
+ * Storage backends live in lib/ and share one interface
+ * (run / get / all / exec / batch / transaction / close):
+ *  - lib/db-sqlite.js  local SQLite file (node server.js, default)
+ *  - lib/db-libsql.js  Turso / libSQL (node server.js with TURSO_DATABASE_URL)
+ *  - lib/db-d1.js      Cloudflare D1 (worker.js on Cloudflare Workers)
  */
-const path = require('path');
 const crypto = require('crypto');
-const sqlite3 = require('sqlite3');
-
-const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'exam_platform.db');
-const TURSO_URL = process.env.TURSO_DATABASE_URL || '';
-const TURSO_TOKEN = process.env.TURSO_AUTH_TOKEN || '';
-
-/** Serializes all queries so transactions never interleave with other requests. */
-class Serialized {
-  constructor() { this._lock = Promise.resolve(); }
-  _withLock(fn) {
-    const result = this._lock.then(() => fn());
-    this._lock = result.catch(() => {});
-    return result;
-  }
-}
 
 /* ------------------------------------------------------------------ */
-/* Backend 1: local SQLite file (sqlite3)                              */
+/* Password hashing                                                    */
+/* New hashes: PBKDF2-SHA256 stored as "pbkdf2:<iterations>:<hex>".     */
+/* The iteration count is kept modest so a login fits the CPU budget    */
+/* of Cloudflare Workers' free plan. Older scrypt hashes (plain hex)    */
+/* from earlier versions are still accepted.                            */
 /* ------------------------------------------------------------------ */
-class SqliteFileDatabase extends Serialized {
-  constructor(file) {
-    super();
-    this.kind = 'sqlite-file';
-    this.file = file;
-    this.db = new sqlite3.Database(file);
-  }
+const PBKDF2_ITERATIONS = 20000;
 
-  _raw(method, sql, params = []) {
-    return new Promise((resolve, reject) => {
-      if (method === 'run') {
-        this.db.run(sql, params, function onRun(err) {
-          if (err) return reject(err);
-          resolve({ lastID: this.lastID, changes: this.changes });
-        });
-      } else {
-        this.db[method](sql, params, (err, result) => (err ? reject(err) : resolve(result)));
-      }
-    });
-  }
-
-  run(sql, params) { return this._withLock(() => this._raw('run', sql, params)); }
-  get(sql, params) { return this._withLock(() => this._raw('get', sql, params)); }
-  all(sql, params) { return this._withLock(() => this._raw('all', sql, params)); }
-
-  exec(sql) {
-    return this._withLock(() => new Promise((resolve, reject) => {
-      this.db.exec(sql, (err) => (err ? reject(err) : resolve()));
-    }));
-  }
-
-  /** Runs [sql, params] pairs atomically; returns one { lastID, changes } per statement. */
-  batch(statements) {
-    return this.transaction(async (tx) => {
-      const out = [];
-      for (const [sql, params] of statements) out.push(await tx.run(sql, params));
-      return out;
-    });
-  }
-
-  /** Runs fn(tx) inside BEGIN/COMMIT; all other queries wait until it finishes. */
-  transaction(fn) {
-    return this._withLock(async () => {
-      const tx = {
-        run: (sql, params) => this._raw('run', sql, params),
-        get: (sql, params) => this._raw('get', sql, params),
-        all: (sql, params) => this._raw('all', sql, params),
-      };
-      await this._raw('run', 'BEGIN IMMEDIATE');
-      try {
-        const out = await fn(tx);
-        await this._raw('run', 'COMMIT');
-        return out;
-      } catch (err) {
-        await this._raw('run', 'ROLLBACK').catch(() => {});
-        throw err;
-      }
-    });
-  }
-
-  close() { return new Promise((resolve) => this.db.close(() => resolve())); }
-}
-
-/* ------------------------------------------------------------------ */
-/* Backend 2: Turso / libSQL (@libsql/client)                          */
-/* ------------------------------------------------------------------ */
-const toArgs = (params = []) => params.map((v) => (v === undefined ? null : v));
-const toRunResult = (rs) => ({
-  lastID: rs.lastInsertRowid === undefined || rs.lastInsertRowid === null ? undefined : Number(rs.lastInsertRowid),
-  changes: rs.rowsAffected,
-});
-const toRows = (rs) => rs.rows.map((row) => {
-  const obj = {};
-  rs.columns.forEach((col, i) => {
-    const v = row[i];
-    obj[col] = typeof v === 'bigint' ? Number(v) : v;
-  });
-  return obj;
-});
-const executor = (target) => ({
-  run: async (sql, params) => toRunResult(await target.execute({ sql, args: toArgs(params) })),
-  get: async (sql, params) => toRows(await target.execute({ sql, args: toArgs(params) }))[0],
-  all: async (sql, params) => toRows(await target.execute({ sql, args: toArgs(params) })),
-});
-
-class LibsqlDatabase extends Serialized {
-  constructor(url, authToken) {
-    super();
-    // Loaded lazily so local-only setups never need the package at runtime
-    // eslint-disable-next-line global-require
-    const { createClient } = require('@libsql/client');
-    this.kind = 'libsql';
-    this.file = url.replace(/\?.*$/, '');
-    this.client = createClient({ url, authToken: authToken || undefined });
-    this._exec = executor(this.client);
-  }
-
-  run(sql, params) { return this._withLock(() => this._exec.run(sql, params)); }
-  get(sql, params) { return this._withLock(() => this._exec.get(sql, params)); }
-  all(sql, params) { return this._withLock(() => this._exec.all(sql, params)); }
-
-  exec(sql) {
-    // journal_mode / foreign_keys pragmas are managed by the server on Turso
-    const cleaned = sql.split('\n').filter((line) => !/^\s*PRAGMA\b/i.test(line)).join('\n');
-    return this._withLock(() => this.client.executeMultiple(cleaned));
-  }
-
-  batch(statements) {
-    return this._withLock(async () => {
-      const results = await this.client.batch(statements.map(([sql, params]) => ({ sql, args: toArgs(params) })), 'write');
-      return results.map(toRunResult);
-    });
-  }
-
-  transaction(fn) {
-    return this._withLock(async () => {
-      const tx = await this.client.transaction('write');
-      try {
-        const out = await fn(executor(tx));
-        await tx.commit();
-        return out;
-      } catch (err) {
-        await tx.rollback().catch(() => {});
-        throw err;
-      } finally {
-        tx.close();
-      }
-    });
-  }
-
-  close() { this.client.close(); return Promise.resolve(); }
-}
-
-function openDatabase() {
-  if (TURSO_URL) {
-    const url = TURSO_URL.trim();
-    if (!/^(libsql|https?|wss?|file):/i.test(url)) {
-      throw new Error(
-        `TURSO_DATABASE_URL is not a database URL (got "${url.slice(0, 12)}..."). `
-        + 'It must look like libsql://<database>-<org>.<region>.turso.io '
-        + '/ ค่า TURSO_DATABASE_URL ไม่ถูกต้อง ต้องขึ้นต้นด้วย libsql:// (คัดลอกจากหน้าฐานข้อมูลใน Turso)'
-      );
-    }
-    const token = TURSO_TOKEN.trim().replace(/^Bearer\s+/i, '').replace(/^["']|["']$/g, '');
-    if (/^(libsql|https?|wss?):/i.test(url)) {
-      if (!token) {
-        throw new Error('TURSO_AUTH_TOKEN is empty / ยังไม่ได้ใส่ค่า TURSO_AUTH_TOKEN (โทเคนจาก Turso ขึ้นต้นด้วย eyJ)');
-      }
-      // Turso database tokens are JWTs: three base64url parts separated by dots, starting with "eyJ"
-      if (!/^eyJ[\w-]*\.[\w-]+\.[\w-]+$/.test(token)) {
-        throw new Error(
-          `TURSO_AUTH_TOKEN does not look like a Turso database token (starts with "${token.slice(0, 4)}", ${token.length} chars). `
-          + '/ ค่า TURSO_AUTH_TOKEN ไม่ใช่โทเคนฐานข้อมูล ต้องขึ้นต้นด้วย eyJ และมีจุด (.) 2 จุด '
-          + 'สร้างใหม่ได้ที่หน้าฐานข้อมูล scholarquest ใน Turso → Create Token'
-        );
-      }
-    }
-    return new LibsqlDatabase(url, token);
-  }
-  return new SqliteFileDatabase(DB_PATH);
-}
-
-/* ------------------------------------------------------------------ */
-/* Password hashing (scrypt, no native dependency)                     */
-/* ------------------------------------------------------------------ */
 function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
-  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
-  return { hash, salt };
+  const derived = crypto.pbkdf2Sync(password, salt, PBKDF2_ITERATIONS, 32, 'sha256').toString('hex');
+  return { hash: `pbkdf2:${PBKDF2_ITERATIONS}:${derived}`, salt };
 }
 
-function verifyPassword(password, salt, expectedHash) {
-  const hash = crypto.scryptSync(password, salt, 64);
-  const expected = Buffer.from(expectedHash, 'hex');
-  return expected.length === hash.length && crypto.timingSafeEqual(hash, expected);
+function verifyPassword(password, salt, storedHash) {
+  let actual;
+  let expected;
+  if (storedHash.startsWith('pbkdf2:')) {
+    const [, iterations, hex] = storedHash.split(':');
+    expected = Buffer.from(hex, 'hex');
+    actual = crypto.pbkdf2Sync(password, salt, Number(iterations), expected.length, 'sha256');
+  } else {
+    expected = Buffer.from(storedHash, 'hex');
+    actual = crypto.scryptSync(password, salt, 64);
+  }
+  return expected.length === actual.length && crypto.timingSafeEqual(actual, expected);
 }
 
 /* ------------------------------------------------------------------ */
@@ -238,6 +72,7 @@ CREATE TABLE IF NOT EXISTS Users (
   equipped_frame    TEXT,
   equipped_effect   TEXT,
   equipped_particle TEXT,
+  last_seen_at      INTEGER,
   created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   last_login_at     TEXT
 );
@@ -315,6 +150,18 @@ CREATE TABLE IF NOT EXISTS ExamSessions (
   mode        TEXT NOT NULL,
   data        TEXT NOT NULL,
   started_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ActivityLog (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  message     TEXT NOT NULL,
+  icon        TEXT NOT NULL,
+  created_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS Meta (
+  key    TEXT PRIMARY KEY,
+  value  TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_questions_filter ON Questions(subject, subcategory, difficulty);
@@ -683,63 +530,106 @@ const QUESTIONS = [
 /* ------------------------------------------------------------------ */
 /* Init                                                                */
 /* ------------------------------------------------------------------ */
+/** D1 accepts at most 100 bound parameters per statement, so multi-row inserts are chunked. */
+function multiRowInsert(prefix, columns, rows, suffix = '') {
+  const perRow = columns.length;
+  const rowsPerStatement = Math.max(1, Math.floor(96 / perRow));
+  const statements = [];
+  for (let i = 0; i < rows.length; i += rowsPerStatement) {
+    const chunk = rows.slice(i, i + rowsPerStatement);
+    const placeholders = chunk.map(() => `(${columns.map(() => '?').join(', ')})`).join(', ');
+    statements.push([`${prefix} (${columns.join(', ')}) VALUES ${placeholders} ${suffix}`.trim(), chunk.flat()]);
+  }
+  return statements;
+}
+
 async function seedShop(db) {
-  await db.batch(SHOP_ITEMS.map((it, i) => [
-    `INSERT INTO ShopItems (item_key, category, name, description, price, rarity, preview, sort_order)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(item_key) DO UPDATE SET category=excluded.category, name=excluded.name,
+  await db.batch(multiRowInsert(
+    'INSERT INTO ShopItems',
+    ['item_key', 'category', 'name', 'description', 'price', 'rarity', 'preview', 'sort_order'],
+    SHOP_ITEMS.map((it, i) => [it.key, it.cat, it.name, it.desc, it.price, it.rarity, it.preview, i]),
+    `ON CONFLICT(item_key) DO UPDATE SET category=excluded.category, name=excluded.name,
        description=excluded.description, price=excluded.price, rarity=excluded.rarity,
-       preview=excluded.preview, sort_order=excluded.sort_order`,
-    [it.key, it.cat, it.name, it.desc, it.price, it.rarity, it.preview, i],
-  ]));
+       preview=excluded.preview, sort_order=excluded.sort_order`
+  ));
 }
 
 async function seedQuestions(db) {
-  const results = await db.batch(QUESTIONS.map((q) => [
-    `INSERT OR IGNORE INTO Questions
-      (seed_key, subject, subcategory, education_level, exam_type, difficulty, question_text, passage, choices, correct_index, explanation, source)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [q.k, q.s, q.c, q.l, q.t, q.d, q.q, q.p || null, JSON.stringify(q.ch), q.a, q.e, q.src || 'คลังข้อสอบมาตรฐาน'],
-  ]));
+  const results = await db.batch(multiRowInsert(
+    'INSERT OR IGNORE INTO Questions',
+    ['seed_key', 'subject', 'subcategory', 'education_level', 'exam_type', 'difficulty', 'question_text', 'passage', 'choices', 'correct_index', 'explanation', 'source'],
+    QUESTIONS.map((q) => [q.k, q.s, q.c, q.l, q.t, q.d, q.q, q.p || null, JSON.stringify(q.ch), q.a, q.e, q.src || 'คลังข้อสอบมาตรฐาน'])
+  ));
   return results.reduce((n, r) => n + r.changes, 0);
 }
 
-async function seedAdmin(db) {
-  const existing = await db.get('SELECT id FROM Users WHERE username = ?', ['admin']);
+/** Changes whenever the built-in shop items or questions change, so seeding only runs when needed. */
+const SEED_VERSION = crypto.createHash('sha256')
+  .update(JSON.stringify([SHOP_ITEMS, QUESTIONS]))
+  .digest('hex')
+  .slice(0, 16);
+
+/**
+ * Creates the "admin" account, or re-applies adminPassword to it when one is given.
+ * In production an admin is only created when a password is configured, so a public
+ * deployment never ends up with the well-known development password.
+ */
+async function seedAdmin(db, { adminPassword, isProduction }) {
+  const existing = await db.get('SELECT id, password_hash, password_salt FROM Users WHERE username = ?', ['admin']);
   if (existing) {
-    // Changing ADMIN_PASSWORD on the host and restarting updates the admin password
-    if (process.env.ADMIN_PASSWORD) {
-      const { hash, salt } = hashPassword(process.env.ADMIN_PASSWORD);
+    if (adminPassword && !verifyPassword(adminPassword, existing.password_salt, existing.password_hash)) {
+      const { hash, salt } = hashPassword(adminPassword);
       await db.run('UPDATE Users SET password_hash = ?, password_salt = ? WHERE id = ?', [hash, salt, existing.id]);
+      return 'updated';
     }
-    return false;
+    return 'unchanged';
   }
-  const password = process.env.ADMIN_PASSWORD || 'admin1234';
-  const { hash, salt } = hashPassword(password);
+  if (!adminPassword && isProduction) return 'skipped';
+  const { hash, salt } = hashPassword(adminPassword || 'admin1234');
   await db.run(
-    `INSERT INTO Users (username, password_hash, password_salt, display_name, avatar, role, coins)
+    `INSERT OR IGNORE INTO Users (username, password_hash, password_salt, display_name, avatar, role, coins)
      VALUES (?, ?, ?, ?, ?, 'admin', 5000)`,
     ['admin', hash, salt, 'ผู้ดูแลระบบ', '🛡️']
   );
-  return true;
+  return adminPassword ? 'created' : 'created-default';
 }
 
-async function initDatabase() {
-  const db = openDatabase();
+/** Adds columns introduced after a database was first created (ignored when already present). */
+async function migrate(db) {
+  try {
+    await db.run('ALTER TABLE Users ADD COLUMN last_seen_at INTEGER');
+  } catch (err) {
+    if (!/duplicate column/i.test(err.message)) throw err;
+  }
+}
+
+/**
+ * Creates tables, migrates and seeds the given backend.
+ * options: { adminPassword, isProduction }
+ */
+async function initDatabase(db, { adminPassword = '', isProduction = false } = {}) {
   let step = 'connect';
   let added = 0;
-  let adminCreated = false;
+  let admin = 'unchanged';
   try {
     // Each step is labelled so hosting logs show exactly where a failure happened
     await db.get('SELECT 1 AS ok');
     step = 'create tables';
     await db.exec(SCHEMA);
-    step = 'seed shop items';
-    await seedShop(db);
-    step = 'seed questions';
-    added = await seedQuestions(db);
+    step = 'migrate';
+    await migrate(db);
+    step = 'seed data';
+    const seeded = await db.get("SELECT value FROM Meta WHERE key = 'seed_version'");
+    if (!seeded || seeded.value !== SEED_VERSION) {
+      await seedShop(db);
+      added = await seedQuestions(db);
+      await db.run(
+        "INSERT INTO Meta (key, value) VALUES ('seed_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [SEED_VERSION]
+      );
+    }
     step = 'seed admin';
-    adminCreated = await seedAdmin(db);
+    admin = await seedAdmin(db, { adminPassword, isProduction });
     step = 'clean sessions';
     await db.run("DELETE FROM Sessions WHERE expires_at < datetime('now')");
   } catch (err) {
@@ -750,17 +640,19 @@ async function initDatabase() {
     throw err;
   }
   const { n } = await db.get('SELECT COUNT(*) AS n FROM Questions');
-  console.log(`[db] ${db.kind === 'libsql' ? 'Turso/libSQL' : 'SQLite file'} ${db.file} ready - ${n} questions (${added} newly seeded)`);
-  if (adminCreated) {
-    console.log(`[db] admin account created -> username: admin / password: ${process.env.ADMIN_PASSWORD ? '(ADMIN_PASSWORD env)' : 'admin1234'}  (change it!)`);
-  }
+  const label = { 'sqlite-file': 'SQLite file', libsql: 'Turso/libSQL', d1: 'Cloudflare D1' }[db.kind] || db.kind;
+  console.log(`[db] ${label} ${db.file} ready - ${n} questions (${added} newly seeded)`);
+  if (admin === 'created') console.log('[db] admin account created with ADMIN_PASSWORD');
+  if (admin === 'created-default') console.log('[db] admin account created -> username: admin / password: admin1234  (development only - set ADMIN_PASSWORD!)');
+  if (admin === 'updated') console.log('[db] admin password updated from ADMIN_PASSWORD');
+  if (admin === 'skipped') console.warn('[db] ADMIN_PASSWORD is not set, so no admin account was created (set it to enable admin login)');
   return db;
 }
 
 /* ------------------------------------------------------------------ */
 /* Admin / Debug database dump                                         */
 /* ------------------------------------------------------------------ */
-const DUMP_TABLES = ['Users', 'ExamHistory', 'UserInventory', 'ShopItems', 'Questions', 'Sessions', 'ExamSessions'];
+const DUMP_TABLES = ['Users', 'ExamHistory', 'UserInventory', 'ShopItems', 'Questions', 'Sessions', 'ExamSessions', 'ActivityLog'];
 const JSON_COLUMNS = { Questions: ['choices'], ExamHistory: ['details', 'subcategories'] };
 
 async function dumpDatabase(db, { includeDetails = false } = {}) {
@@ -824,5 +716,5 @@ function registerDbDumpRoute(app, db, canAccess) {
 
 module.exports = {
   initDatabase, hashPassword, verifyPassword, dumpDatabase, registerDbDumpRoute,
-  DB_PATH, QUESTIONS, SHOP_ITEMS,
+  QUESTIONS, SHOP_ITEMS,
 };

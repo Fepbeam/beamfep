@@ -1,4 +1,6 @@
-node_modules/
+*.log
+.dev.vars*
+.wrangler/
 exam_platform.db
 exam_platform.db-*
-*.log
+node_modules/

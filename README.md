@@ -1,6 +1,6 @@
 # ScholarQuest – สนามสอบนักปราชญ์
 
-A gamified academic exam and practice platform with a fully Thai UI. Built with Express, SQLite (`sqlite3`) and Socket.io.
+A gamified academic exam and practice platform with a fully Thai UI. Built with Express 5, SQLite and Socket.io. It runs as a normal Node.js server or on Cloudflare Workers with D1.
 
 ## Run
 
@@ -22,13 +22,24 @@ Then open http://localhost:3000.
 | `DB_PATH` | `./exam_platform.db` | SQLite file location (used when `TURSO_DATABASE_URL` is unset) |
 | `TURSO_DATABASE_URL` | *(empty)* | Use a Turso/libSQL cloud database instead of the local file, e.g. `libsql://name-org.turso.io` |
 | `TURSO_AUTH_TOKEN` | *(empty)* | Auth token for the Turso database |
-| `ADMIN_PASSWORD` | `admin1234` | Password for the seeded `admin` account. When set, it is re-applied on every start, so changing it changes the admin password |
+| `ADMIN_PASSWORD` | `admin1234` (dev only) | Password for the `admin` account. When set, it is re-applied on start, so changing it changes the admin password. With `NODE_ENV=production` and no password, no admin account is created |
 | `ADMIN_KEY` | *(empty)* | If set, admin APIs and the DB dump also accept `?key=<ADMIN_KEY>` or the `x-admin-key` header |
 | `NODE_ENV` | | Set to `production` to stop the DB dump being open to everyone |
 
 ## Hosting 24/7
 
-See [DEPLOY_TH.md](DEPLOY_TH.md) for a step-by-step Thai guide. It covers free hosting on Render, with the data kept in Turso so it survives Render's ephemeral filesystem. In-progress exams are stored in the database too, so a restart or sleep in the middle of an exam doesn't lose it. `GET /healthz` can be used as the health check.
+Two free options, each with a step-by-step Thai guide:
+
+- **Cloudflare Workers + D1 (recommended):** see [DEPLOY_WORKERS_TH.md](DEPLOY_WORKERS_TH.md). It doesn't sleep, and the D1 database is created automatically on the first deploy. Static files are served as Workers Static Assets, `/api/*` runs the same Express app, and live updates use polling every 15 seconds instead of Socket.io. Set the `ADMIN_PASSWORD` secret to create the admin account.
+- **Render + Turso:** see [DEPLOY_TH.md](DEPLOY_TH.md). The free instance sleeps after 15 minutes idle, so the data is kept in Turso to survive Render's ephemeral filesystem.
+
+In-progress exams are stored in the database on every backend, so a restart in the middle of an exam doesn't lose it. `GET /healthz` can be used as a health check.
+
+To run the Workers version locally:
+
+```bash
+npx wrangler dev --var ADMIN_PASSWORD:admin1234
+```
 
 ## Inspecting the database
 
@@ -53,6 +64,9 @@ curl -X POST http://localhost:3000/api/admin/questions \
 
 ## Files
 
-- `server.js`: API, auth, exam engine, rewards, shop, leaderboard and realtime events
-- `database.js`: storage backends (SQLite file or Turso), schema, seed data and the db-dump route
+- `app-core.js`: the whole REST API (auth, exam engine, rewards, shop, leaderboard, activity feed, admin), shared by both entry points
+- `server.js`: Node.js entry: static files, Socket.io realtime, SQLite file or Turso
+- `worker.js` + `wrangler.jsonc`: Cloudflare Workers entry: static assets, D1, polling realtime
+- `database.js`: schema, seed data, password hashing, initialization and the db-dump route
+- `lib/`: storage backends (`db-sqlite.js`, `db-libsql.js`, `db-d1.js`) behind one interface
 - `public/`: the single-page frontend (`index.html`, `styles.css`, `app.js`)
