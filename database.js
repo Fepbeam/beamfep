@@ -172,10 +172,21 @@ function openDatabase() {
         + '/ ค่า TURSO_DATABASE_URL ไม่ถูกต้อง ต้องขึ้นต้นด้วย libsql:// (คัดลอกจากหน้าฐานข้อมูลใน Turso)'
       );
     }
-    if (/^(libsql|https?|wss?):/i.test(url) && !TURSO_TOKEN.trim()) {
-      throw new Error('TURSO_AUTH_TOKEN is empty / ยังไม่ได้ใส่ค่า TURSO_AUTH_TOKEN (โทเคนจาก Turso ขึ้นต้นด้วย eyJ)');
+    const token = TURSO_TOKEN.trim().replace(/^Bearer\s+/i, '').replace(/^["']|["']$/g, '');
+    if (/^(libsql|https?|wss?):/i.test(url)) {
+      if (!token) {
+        throw new Error('TURSO_AUTH_TOKEN is empty / ยังไม่ได้ใส่ค่า TURSO_AUTH_TOKEN (โทเคนจาก Turso ขึ้นต้นด้วย eyJ)');
+      }
+      // Turso database tokens are JWTs: three base64url parts separated by dots, starting with "eyJ"
+      if (!/^eyJ[\w-]*\.[\w-]+\.[\w-]+$/.test(token)) {
+        throw new Error(
+          `TURSO_AUTH_TOKEN does not look like a Turso database token (starts with "${token.slice(0, 4)}", ${token.length} chars). `
+          + '/ ค่า TURSO_AUTH_TOKEN ไม่ใช่โทเคนฐานข้อมูล ต้องขึ้นต้นด้วย eyJ และมีจุด (.) 2 จุด '
+          + 'สร้างใหม่ได้ที่หน้าฐานข้อมูล scholarquest ใน Turso → Create Token'
+        );
+      }
     }
-    return new LibsqlDatabase(url, TURSO_TOKEN.trim());
+    return new LibsqlDatabase(url, token);
   }
   return new SqliteFileDatabase(DB_PATH);
 }
@@ -715,11 +726,29 @@ async function seedAdmin(db) {
 
 async function initDatabase() {
   const db = openDatabase();
-  await db.exec(SCHEMA);
-  await seedShop(db);
-  const added = await seedQuestions(db);
-  const adminCreated = await seedAdmin(db);
-  await db.run("DELETE FROM Sessions WHERE expires_at < datetime('now')");
+  let step = 'connect';
+  let added = 0;
+  let adminCreated = false;
+  try {
+    // Each step is labelled so hosting logs show exactly where a failure happened
+    await db.get('SELECT 1 AS ok');
+    step = 'create tables';
+    await db.exec(SCHEMA);
+    step = 'seed shop items';
+    await seedShop(db);
+    step = 'seed questions';
+    added = await seedQuestions(db);
+    step = 'seed admin';
+    adminCreated = await seedAdmin(db);
+    step = 'clean sessions';
+    await db.run("DELETE FROM Sessions WHERE expires_at < datetime('now')");
+  } catch (err) {
+    console.error(`[db] failed at step "${step}" using ${db.kind} ${db.file}: ${err.message}`);
+    if (db.kind === 'libsql' && step === 'connect') {
+      console.error('[db] เชื่อมต่อ Turso ไม่ได้: ตรวจว่า TURSO_AUTH_TOKEN เป็นโทเคนของฐานข้อมูลนี้ (สร้างจากหน้าฐานข้อมูลใน Turso) และยังไม่ถูกยกเลิก');
+    }
+    throw err;
+  }
   const { n } = await db.get('SELECT COUNT(*) AS n FROM Questions');
   console.log(`[db] ${db.kind === 'libsql' ? 'Turso/libSQL' : 'SQLite file'} ${db.file} ready - ${n} questions (${added} newly seeded)`);
   if (adminCreated) {
