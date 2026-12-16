@@ -52,10 +52,11 @@ function createVercelApp() {
   const app = express();
   app.disable('x-powered-by');
   app.use(createApp({ db, config, ready }));
-  // public/ is served by Vercel's CDN; send any other page back to the app's home
+  // Vercel's CDN serves the files in public/ (e.g. /index.html) but sends "/" and other
+  // pages to this function, so point them at the app's page on the CDN
   app.use((req, res, next) => {
     if (req.method !== 'GET' || req.path.startsWith('/api/')) return next();
-    return res.redirect('/');
+    return res.redirect(302, '/index.html');
   });
   return app;
 }
