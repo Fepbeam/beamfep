@@ -28,9 +28,10 @@ Then open http://localhost:3000.
 
 ## Hosting 24/7
 
-Two free options, each with a step-by-step Thai guide:
+Three free options, each with a step-by-step Thai guide:
 
-- **Cloudflare Workers + D1 (recommended):** see [DEPLOY_WORKERS_TH.md](DEPLOY_WORKERS_TH.md). It doesn't sleep, and the D1 database is created automatically on the first deploy. Static files are served as Workers Static Assets, `/api/*` runs the same Express app, and live updates use polling every 15 seconds instead of Socket.io. Set the `ADMIN_PASSWORD` secret to create the admin account.
+- **Vercel + Turso (easiest):** see [DEPLOY_VERCEL_TH.md](DEPLOY_VERCEL_TH.md). Import the repo, set `ADMIN_PASSWORD`, then add Turso from the project's Storage tab (it sets `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`) and redeploy. When the `VERCEL` environment variable is present, `server.js` exports the Express app instead of listening, Vercel serves `public/` from its CDN, and live updates use polling.
+- **Cloudflare Workers + D1:** see [DEPLOY_WORKERS_TH.md](DEPLOY_WORKERS_TH.md). It doesn't sleep, and the D1 database is created automatically on the first deploy. Static files are served as Workers Static Assets, `/api/*` runs the same Express app, and live updates use polling every 15 seconds instead of Socket.io. Set the `ADMIN_PASSWORD` secret to create the admin account.
 - **Render + Turso:** see [DEPLOY_TH.md](DEPLOY_TH.md). The free instance sleeps after 15 minutes idle, so the data is kept in Turso to survive Render's ephemeral filesystem.
 
 In-progress exams are stored in the database on every backend, so a restart in the middle of an exam doesn't lose it. `GET /healthz` can be used as a health check.
@@ -65,8 +66,8 @@ curl -X POST http://localhost:3000/api/admin/questions \
 ## Files
 
 - `app-core.js`: the whole REST API (auth, exam engine, rewards, shop, leaderboard, activity feed, admin), shared by both entry points
-- `server.js`: Node.js entry: static files, Socket.io realtime, SQLite file or Turso
+- `server.js`: Node.js entry: static files, Socket.io realtime, SQLite file or Turso; exports the Express app on Vercel
 - `worker.js` + `wrangler.jsonc`: Cloudflare Workers entry: static assets, D1, polling realtime
 - `database.js`: schema, seed data, password hashing, initialization and the db-dump route
-- `lib/`: storage backends (`db-sqlite.js`, `db-libsql.js`, `db-d1.js`) behind one interface
+- `lib/`: storage backends (`db-sqlite.js`, `db-libsql.js`, `db-d1.js`) behind one interface, plus `lazy-db.js` for opening the database on the first request
 - `public/`: the single-page frontend (`index.html`, `styles.css`, `app.js`)

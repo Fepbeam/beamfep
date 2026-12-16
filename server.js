@@ -1,31 +1,72 @@
 /**
  * server.js
- * Node.js entry point: serves the SPA from public/, mounts the API from app-core.js
- * and pushes live updates (presence, leaderboard, activity) over Socket.io.
+ * Node.js entry point for the ScholarQuest web app.
  *
- * Storage: local SQLite file by default, or Turso when TURSO_DATABASE_URL is set.
- * Run: npm install && node server.js
+ * Normal Node hosts (Codespaces, Render, your own computer):
+ *   `node server.js` serves public/, mounts the API from app-core.js and pushes
+ *   live updates over Socket.io. Storage: local SQLite file, or Turso when
+ *   TURSO_DATABASE_URL is set.
+ *
+ * Vercel (detected by the VERCEL environment variable):
+ *   this file exports the Express app, which Vercel runs as a function, and
+ *   Vercel serves public/ from its CDN. Storage must be Turso (Vercel → Storage),
+ *   live updates use polling, and the database is opened on the first request.
  */
 const path = require('path');
 const http = require('http');
 const express = require('express');
-const { Server } = require('socket.io');
 const { initDatabase } = require('./database');
 const { openDatabase } = require('./lib/open-node-db');
+const { LazyDatabase } = require('./lib/lazy-db');
 const { createApp } = require('./app-core');
 
 const PORT = Number(process.env.PORT) || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
-async function main() {
-  const config = {
-    adminKey: process.env.ADMIN_KEY || '',
-    isProduction: process.env.NODE_ENV === 'production',
+const config = {
+  adminKey: process.env.ADMIN_KEY || '',
+  isProduction: process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL),
+};
+const dbOptions = { adminPassword: process.env.ADMIN_PASSWORD || '', isProduction: config.isProduction };
+
+/* ------------------------------------------------------------------ */
+/* Vercel: export the app, open the database lazily                    */
+/* ------------------------------------------------------------------ */
+function createVercelApp() {
+  const db = new LazyDatabase();
+  let initPromise = null;
+  const ready = () => {
+    if (!initPromise) {
+      initPromise = (async () => {
+        db.attach(openDatabase());
+        await initDatabase(db.inner, dbOptions);
+      })().catch((err) => {
+        initPromise = null; // retry on the next request (e.g. after Turso is connected)
+        db.attach(null);
+        throw err;
+      });
+    }
+    return initPromise;
   };
-  const db = await initDatabase(openDatabase(), {
-    adminPassword: process.env.ADMIN_PASSWORD || '',
-    isProduction: config.isProduction,
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(createApp({ db, config, ready }));
+  // public/ is served by Vercel's CDN; send any other page back to the app's home
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' || req.path.startsWith('/api/')) return next();
+    return res.redirect('/');
   });
+  return app;
+}
+
+/* ------------------------------------------------------------------ */
+/* Everywhere else: a long-running server with Socket.io               */
+/* ------------------------------------------------------------------ */
+async function main() {
+  // eslint-disable-next-line global-require
+  const { Server } = require('socket.io');
+  const db = await initDatabase(openDatabase(), dbOptions);
 
   const outer = express();
   const server = http.createServer(outer);
@@ -96,7 +137,11 @@ async function main() {
   process.on('SIGTERM', shutdown);
 }
 
-main().catch((err) => {
-  console.error('[fatal]', err);
-  process.exit(1);
-});
+if (process.env.VERCEL) {
+  module.exports = createVercelApp();
+} else {
+  main().catch((err) => {
+    console.error('[fatal]', err);
+    process.exit(1);
+  });
+}

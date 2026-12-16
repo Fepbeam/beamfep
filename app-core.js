@@ -1012,7 +1012,9 @@ function createApp({ db, config = {}, realtime, ready } = {}) {
     if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'รูปแบบ JSON ไม่ถูกต้อง' });
     const status = err.status || 500;
     if (status >= 500) console.error('[error]', err);
-    return res.status(status).json({ error: status >= 500 ? 'เกิดข้อผิดพลาดภายในเซิร์ฟเวอร์ กรุณาลองใหม่อีกครั้ง' : err.message });
+    // err.expose marks server-side errors whose message is safe and useful to show (e.g. setup problems)
+    const message = status >= 500 && !err.expose ? 'เกิดข้อผิดพลาดภายในเซิร์ฟเวอร์ กรุณาลองใหม่อีกครั้ง' : err.message;
+    return res.status(status).json({ error: message });
   });
 
   return app;
